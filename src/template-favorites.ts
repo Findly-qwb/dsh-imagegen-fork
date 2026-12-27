@@ -66,6 +66,8 @@ function normalizeFavorite(raw: unknown): TemplateFavorite | undefined {
   const item = rawCase as Record<string, unknown>
   const title = typeof item.title === 'string' ? item.title : ''
   const prompt = typeof item.prompt === 'string' ? item.prompt : ''
+  // Read-only prompt-less Civitai cards may be starred: the prompt marker is
+  // a stable string, so the empty-prompt check still rejects broken records.
   if (id === '' || title === '' || prompt === '') return undefined
   // Keep only the wire fields so hand-edited files cannot smuggle extras.
   const snapshot: TemplateCase = {

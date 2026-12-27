@@ -25,7 +25,7 @@ import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_TEMPLATE_SOURCE_ID, TEMPLATE_SOURCES, type TemplateCase, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
+import { CIVITAI_PROMPTLESS_PREFIX, DEFAULT_CIVITAI_PERIOD, DEFAULT_TEMPLATE_SOURCE_ID, TEMPLATE_SOURCES, isCivitaiPeriod, isPromptlessTemplate, type CivitaiPeriod, type TemplateCase, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
 
 /** Host-side fetch definition of one source (ids mirror TEMPLATE_SOURCES). */
 interface TemplateSourceDef {
@@ -85,6 +85,12 @@ const SOURCE_DEFS: Record<string, TemplateSourceDef> = {
     refreshable: false,
     allowedImageHosts: ['raw.githubusercontent.com'],
   },
+  civitai: {
+    // No bundled snapshot: the feed is dynamic and only pulled on demand.
+    bundledPath: fileURLToPath(new URL('../src/templates/civitai-cases.json', import.meta.url)),
+    refreshable: true,
+    allowedImageHosts: ['image.civitai.com'],
+  },
 }
 
 /** Category label map mirrored from the upstream sites' site.js (zh names). */
@@ -130,6 +136,277 @@ const FETCH_TIMEOUT_MS = 60_000
 
 /** Refuse to cache implausibly large "images". */
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+/* ------------------------------ Civitai (civitai.red) --------------------- */
+
+/** Public images feed of the mature-enabled Civitai front door. */
+const CIVITAI_API = 'https://civitai.red/api/v1/images'
+/** User-facing page of one image. */
+const CIVITAI_IMAGE_PAGE = 'https://civitai.red/images/'
+/** One page of the feed; the API maximum is 200, 100 keeps one click quick. */
+const CIVITAI_PAGE_LIMIT = 100
+/** All maturity levels at once: None | Soft | Mature | X. */
+const CIVITAI_BROWSING_LEVEL = 31
+/** The only sort this source pulls (matches the Civitai "Most Reactions" menu). */
+const CIVITAI_SORT = 'Most Reactions'
+/**
+ * Default time window for the Civitai feed: the website's `imageFilterSchema`
+ * defaults to `period: Week` with `sort: MostReactions`. The API defaults to
+ * `AllTime` when `period` is omitted, so the value is always sent explicitly.
+ */
+const CIVITAI_PERIOD: CivitaiPeriod = DEFAULT_CIVITAI_PERIOD
+/** Request budget for one feed page. */
+const CIVITAI_PAGE_TIMEOUT_MS = 45_000
+/** Retry budget for a transient overloaded response (503 / 429). */
+const CIVITAI_RETRY_ATTEMPTS = 3
+/** Content-level label map; the category IS the Civitai maturity level. */
+const CIVITAI_LEVEL_ZH: Record<string, string> = {
+  None: '全年龄',
+  Soft: '轻度',
+  Mature: '成熟',
+  X: '成人',
+}
+/** Only plain images are mirrored; videos and audio carry no prompt metadata. */
+const CIVITAI_MEDIA_TYPE = 'image'
+
+/** One persisted Civitai feed state, kept beside the generated case list. */
+interface CivitaiFeedState {
+  /** Opaque cursor returned by the last successful page (absent at the end). */
+  cursor?: string
+  /** Time window the cursor belongs to; changing it restarts the feed. */
+  period?: CivitaiPeriod
+  /**
+   * True when the stored list was pulled with prompt-less images kept. Older
+   * caches (before that change) lack the flag, so their cursor belongs to a
+   * list that dropped those entries: they restart once to mirror the feed.
+   */
+  promptless?: boolean
+  /** When the last page was pulled. */
+  updatedAt?: string
+  /** Whether the feed reported no further pages. */
+  exhausted?: boolean
+}
+
+/** Normalize one raw Civitai image into the library's wire case. */
+function civitaiCaseOf(raw: unknown): TemplateCase | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  if (record.type !== CIVITAI_MEDIA_TYPE) return undefined
+  const id = typeof record.id === 'number' && Number.isFinite(record.id)
+    ? String(record.id)
+    : typeof record.id === 'string' ? record.id.trim() : ''
+  if (id === '') return undefined
+  const meta = record.meta !== null && typeof record.meta === 'object' ? record.meta as Record<string, unknown> : undefined
+  const prompt = typeof meta?.prompt === 'string' ? meta.prompt.trim() : ''
+  // An image without generation metadata still belongs to the feed (it is
+  // shown on the site); it becomes a read-only case the client filters out
+  // unless the user opts in to prompt-less entries.
+  const promptless = prompt === ''
+  const rawUrl = typeof record.url === 'string' ? record.url.trim() : ''
+  let image = ''
+  try {
+    const parsed = new URL(rawUrl)
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.toLowerCase() === 'image.civitai.com') {
+      // Cards and details are small: the CDN serves a width-bounded JPEG for
+      // the same object, while the full original stays in the prompt links.
+      const thumb = new URL(parsed.toString().replace('/original=true/', '/width=450/'))
+      image = thumb.toString()
+    }
+  } catch { /* unusable URL → empty image */ }
+  if (image === '') return undefined
+  const level = typeof record.nsfwLevel === 'string' && record.nsfwLevel !== '' ? record.nsfwLevel : 'None'
+  const categoryZh = CIVITAI_LEVEL_ZH[level] ?? level
+  const username = typeof record.username === 'string' ? record.username.trim() : ''
+  const baseModel = typeof record.baseModel === 'string' ? record.baseModel.trim() : ''
+  const tags = Array.isArray(record.tags)
+    ? record.tags
+      .map(tag => (tag !== null && typeof tag === 'object' ? (tag as { name?: unknown }).name : undefined))
+      .filter((name): name is string => typeof name === 'string' && name.trim() !== '')
+      .map(name => name.trim())
+    : []
+  let title: string
+  if (promptless) {
+    // No prompt to title the card with: lead with the model/tool that made it
+    // and the first few tags, which is how the site labels these images.
+    const head = baseModel !== '' ? baseModel : (username !== '' ? `@${username}` : 'Civitai')
+    const detail = tags.length > 0 ? ` · ${tags.slice(0, 4).join(', ')}` : (username !== '' && baseModel !== '' ? ` · @${username}` : '')
+    const rawTitle = `${head}${detail}`
+    title = rawTitle.length > 40 ? `${rawTitle.slice(0, 40)}…` : rawTitle
+  } else {
+    const titleSource = prompt.replace(/\s+/g, ' ').trim()
+    title = titleSource.length > 40 ? `${titleSource.slice(0, 40)}…` : titleSource
+  }
+  const styles = baseModel !== '' ? [baseModel, ...tags] : tags
+  return {
+    id,
+    title,
+    prompt: promptless ? `${CIVITAI_PROMPTLESS_PREFIX}${id}` : prompt,
+    category: level,
+    categoryZh,
+    styles,
+    scenes: [],
+    sourceLabel: username === '' ? '' : `@${username}`,
+    sourceUrl: `${CIVITAI_IMAGE_PAGE}${encodeURIComponent(id)}`,
+    githubUrl: '',
+    image,
+    featured: false,
+  }
+}
+
+/** True when a stored case is a Civitai image without prompt metadata. */
+function isPromptlessCase(item: Pick<TemplateCase, 'prompt'>): boolean {
+  return isPromptlessTemplate(item)
+}
+
+/** Read the persisted Civitai cursor state; undefined when absent/corrupt. */
+async function readCivitaiState(sourceId: string): Promise<CivitaiFeedState | undefined> {
+  try {
+    const raw = JSON.parse(await fs.readFile(path.join(REFRESHED_DIR, sourceId, 'state.json'), 'utf8')) as unknown
+    if (raw === null || typeof raw !== 'object') return undefined
+    const record = raw as Record<string, unknown>
+    return {
+      ...typeof record.cursor === 'string' && record.cursor !== '' ? { cursor: record.cursor } : {},
+      ...isCivitaiPeriod(record.period) ? { period: record.period } : {},
+      ...record.promptless === true ? { promptless: true } : {},
+      ...typeof record.updatedAt === 'string' && record.updatedAt !== '' ? { updatedAt: record.updatedAt } : {},
+      ...record.exhausted === true ? { exhausted: true } : {},
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** Atomically write one small JSON state file beside the source's cases. */
+async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const tmp = `${file}.tmp-${process.pid}`
+  await fs.writeFile(tmp, JSON.stringify(value), 'utf8')
+  await fs.rename(tmp, file)
+}
+
+/** Request one Civitai feed page; retries a transient overload response. */
+async function fetchCivitaiPage(params: URLSearchParams, apiKey: string): Promise<{ items: unknown[]; nextCursor: string }> {
+  const url = `${CIVITAI_API}?${params.toString()}`
+  let lastError: Error | undefined
+  for (let attempt = 1; attempt <= CIVITAI_RETRY_ATTEMPTS; attempt += 1) {
+    let response: Response
+    try {
+      response = await fetch(url, {
+        signal: AbortSignal.timeout(CIVITAI_PAGE_TIMEOUT_MS),
+        headers: apiKey === '' ? undefined : { authorization: `Bearer ${apiKey}` },
+      })
+    } catch (error) {
+      lastError = new Error(`无法连接 Civitai（civitai.red）：${error instanceof Error ? error.message : String(error)}`)
+      if (attempt < CIVITAI_RETRY_ATTEMPTS) continue
+      throw lastError
+    }
+    if (response.status === 401) throw new Error('Civitai API Key 无效或已失效：请到「设置 → 生图配置 → 提示词模板库」更新')
+    if (response.status === 429 || response.status === 503) {
+      lastError = new Error(`Civitai 暂时限流或过载（HTTP ${response.status}），请稍后重试`)
+      if (attempt < CIVITAI_RETRY_ATTEMPTS) {
+        const retryAfter = Number(response.headers.get('retry-after') ?? 2)
+        await new Promise(resolve => setTimeout(resolve, Math.min(10_000, Math.max(500, Number.isFinite(retryAfter) ? retryAfter * 1000 : 2000))))
+        continue
+      }
+      throw lastError
+    }
+    if (!response.ok) throw new Error(`Civitai 返回 HTTP ${response.status}`)
+    let payload: unknown
+    try { payload = await response.json() } catch { throw new Error('Civitai 返回了非 JSON 响应') }
+    if (payload === null || typeof payload !== 'object') throw new Error('Civitai 返回数据格式无效')
+    const record = payload as Record<string, unknown>
+    const items = Array.isArray(record.items) ? record.items : []
+    const metadata = record.metadata !== null && typeof record.metadata === 'object' ? record.metadata as Record<string, unknown> : undefined
+    const nextCursor = typeof metadata?.nextCursor === 'string' ? metadata.nextCursor : ''
+    return { items, nextCursor }
+  }
+  throw lastError ?? new Error('Civitai 请求失败')
+}
+
+/**
+ * Pull the next page of the Civitai feed and merge it into the source's
+ * runtime list. The first call starts at the top of the feed; later calls
+ * continue from the persisted cursor so repeated clicks walk further back.
+ * The API Key is optional (anonymous calls already return every maturity
+ * level); it only lets authenticated callers see their account's ceiling.
+ */
+export async function refreshCivitaiSource(options: { apiKey?: string; period?: CivitaiPeriod } = {}): Promise<{ total: number; added: number; fetchedAt: string; cursor?: string; exhausted?: boolean; period: CivitaiPeriod; promptless: number }> {
+  const sourceId = 'civitai'
+  const apiKey = (options.apiKey ?? '').trim()
+  const period: CivitaiPeriod = isCivitaiPeriod(options.period) ? options.period : CIVITAI_PERIOD
+  const previousState = await readCivitaiState(sourceId)
+  const cached = (await listTemplates(sourceId)).cases
+  // A cursor belongs to the filters it was issued for: when the time window
+  // changed (e.g. an older cache used AllTime), start the feed over so the
+  // library mirrors what the site shows now instead of mixing windows. The
+  // same applies to caches from before prompt-less images were kept.
+  const samePeriod = previousState?.period === period && previousState?.promptless === true
+  const existing = samePeriod ? cached : []
+  // The feed is already exhausted: keep the merged list and say so instead
+  // of restarting from the first page and re-walking old entries.
+  if (samePeriod && previousState?.exhausted === true && existing.length > 0) {
+    return { total: existing.length, added: 0, fetchedAt: previousState.updatedAt ?? new Date().toISOString(), exhausted: true, period, promptless: existing.filter(item => isPromptlessCase(item)).length }
+  }
+  const params = new URLSearchParams({
+    limit: String(CIVITAI_PAGE_LIMIT),
+    sort: CIVITAI_SORT,
+    period,
+    type: CIVITAI_MEDIA_TYPE,
+    withMeta: 'true',
+    withTags: 'true',
+    browsingLevel: String(CIVITAI_BROWSING_LEVEL),
+  })
+  let cursor = samePeriod ? previousState?.cursor ?? '' : ''
+  let page: { items: unknown[]; nextCursor: string }
+  try {
+    if (cursor !== '') params.set('cursor', cursor)
+    page = await fetchCivitaiPage(params, apiKey)
+  } catch (error) {
+    // A stale cursor is rejected with 400: restart from the first page once.
+    if (cursor !== '' && /HTTP 400/.test(error instanceof Error ? error.message : '')) {
+      params.delete('cursor')
+      page = await fetchCivitaiPage(params, apiKey)
+    } else {
+      throw error
+    }
+  }
+  const seen = new Set(existing.map(item => item.id))
+  const fresh: TemplateCase[] = []
+  for (const raw of page.items) {
+    const item = civitaiCaseOf(raw)
+    if (item === undefined || seen.has(item.id)) continue
+    seen.add(item.id)
+    fresh.push(item)
+  }
+  const cases = [...existing, ...fresh]
+  const fetchedAt = new Date().toISOString()
+  const snapshot = {
+    repository: 'https://civitai.red/',
+    sourceUrl: CIVITAI_API,
+    fetchedAt,
+    totalCases: cases.length,
+    cases,
+  }
+  await writeJsonAtomic(path.join(REFRESHED_DIR, sourceId, 'cases.json'), snapshot)
+  const nextState: CivitaiFeedState = {
+    ...page.nextCursor === '' ? { exhausted: true } : { cursor: page.nextCursor },
+    period,
+    promptless: true,
+    updatedAt: fetchedAt,
+  }
+  await writeJsonAtomic(path.join(REFRESHED_DIR, sourceId, 'state.json'), nextState)
+  const result: TemplateListResult = { sourceId, cases, total: cases.length, origin: 'refreshed', repository: snapshot.repository, fetchedAt, period }
+  memos.set(sourceId, result)
+  return {
+    total: cases.length,
+    added: fresh.length,
+    fetchedAt,
+    period,
+    promptless: cases.filter(item => isPromptlessCase(item)).length,
+    ...nextState.cursor === undefined ? {} : { cursor: nextState.cursor },
+    ...nextState.exhausted === true ? { exhausted: true } : {},
+  }
+}
 
 /** Strict legacy reference-image file names this store writes and serves. */
 const IMAGE_FILE_PATTERN = /^case\d+\.(jpg|jpeg|png|webp|gif)$/i
@@ -247,7 +524,8 @@ export async function listTemplates(sourceId: string = DEFAULT_TEMPLATE_SOURCE_I
   const refreshed = await readSnapshotFile(path.join(REFRESHED_DIR, sourceId, 'cases.json'))
     ?? (def.legacySnapshotPath !== undefined ? await readSnapshotFile(LEGACY_SNAPSHOT_PATH) : undefined)
   if (refreshed !== undefined) {
-    const result: TemplateListResult = { sourceId, ...refreshed, total: refreshed.cases.length, origin: 'refreshed' }
+    const period = sourceId === 'civitai' ? (await readCivitaiState(sourceId))?.period : undefined
+    const result: TemplateListResult = { sourceId, ...refreshed, total: refreshed.cases.length, origin: 'refreshed', ...period === undefined ? {} : { period } }
     memos.set(sourceId, result)
     return result
   }
@@ -257,7 +535,7 @@ export async function listTemplates(sourceId: string = DEFAULT_TEMPLATE_SOURCE_I
     memos.set(sourceId, result)
     return result
   }
-  const result: TemplateListResult = { sourceId, cases: [], total: 0, origin: 'bundled', repository: 'freestylefly/awesome-gpt-image-2', fetchedAt: '' }
+  const result: TemplateListResult = { sourceId, cases: [], total: 0, origin: 'bundled', repository: 'freestylefly/awesome-gpt-image-2', fetchedAt: '', ...sourceId === 'civitai' ? { period: (await readCivitaiState(sourceId))?.period ?? CIVITAI_PERIOD } : {} }
   memos.set(sourceId, result)
   return result
 }
@@ -267,7 +545,11 @@ export async function listTemplates(sourceId: string = DEFAULT_TEMPLATE_SOURCE_I
  * as the runtime copy. Throws with a user-presentable message on failure; the
  * previous list (refreshed or bundled) stays active.
  */
-export async function refreshTemplates(sourceId: string = DEFAULT_TEMPLATE_SOURCE_ID): Promise<TemplateRefreshResult> {
+export async function refreshTemplates(sourceId: string = DEFAULT_TEMPLATE_SOURCE_ID, options: { apiKey?: string; period?: CivitaiPeriod } = {}): Promise<TemplateRefreshResult> {
+  if (sourceId === 'civitai') {
+    const result = await refreshCivitaiSource({ apiKey: options.apiKey, period: options.period })
+    return { sourceId, total: result.total, fetchedAt: result.fetchedAt, added: result.added, period: result.period, promptless: result.promptless, ...result.exhausted === true ? { exhausted: true } : {} }
+  }
   const def = sourceDefOf(sourceId)
   if (def === undefined) throw new Error(`未知的模板库来源：${sourceId}`)
   if (def.refreshable === false || def.listUrl === undefined) {
@@ -338,7 +620,9 @@ export async function sampleTemplates(count: number = 9): Promise<TemplateSample
   for (const source of TEMPLATE_SOURCES) {
     try {
       const list = await listTemplates(source.id)
-      if (list.cases.length > 0) pools.push({ sourceId: source.id, cases: shuffled(list.cases) })
+      // Prompt-less Civitai images are browsing-only: never seed a prompt with them.
+      const usable = list.cases.filter(item => !isPromptlessCase(item))
+      if (usable.length > 0) pools.push({ sourceId: source.id, cases: shuffled(usable) })
     } catch { /* an unusable source just contributes nothing */ }
   }
   const picks: TemplateSample[] = []

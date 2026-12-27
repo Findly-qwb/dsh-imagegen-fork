@@ -17,9 +17,21 @@ import { createPortal } from 'react-dom'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ImageGenApi } from './api.ts'
 import { errorMessage, tt } from './helpers.ts'
-import { TEMPLATE_SOURCES, TEMPLATES_API, type TemplateCase, type TemplateFavorite, type TemplateListResult } from '../protocol.ts'
+import { CIVITAI_PERIODS, DEFAULT_CIVITAI_PERIOD, TEMPLATE_SOURCES, TEMPLATES_API, isCivitaiPeriod, isPromptlessTemplate, type CivitaiPeriod, type TemplateCase, type TemplateFavorite, type TemplateListResult } from '../protocol.ts'
 import { DRAWER_WIDTH_KEY, readDrawerWidth, readRecentTemplates, rememberTemplate, type TemplateApplyMode, type TemplateEntry } from './template-library-state.ts'
 import css from './templates.module.css'
+
+/** Maturity levels the Civitai source carries; its category IS this level. */
+const CIVITAI_LEVELS = ['None', 'Soft', 'Mature', 'X'] as const
+type CivitaiLevel = typeof CIVITAI_LEVELS[number]
+/** Select options: each value lists the maturity levels it shows. */
+const CIVITAI_FILTERS: ReadonlyArray<{ id: string; levels: ReadonlyArray<CivitaiLevel> }> = [
+  { id: 'all', levels: CIVITAI_LEVELS },
+  { id: 'pg', levels: ['None'] },
+  { id: 'pg13', levels: ['None', 'Soft'] },
+  { id: 'mature', levels: ['None', 'Soft', 'Mature'] },
+  { id: 'adult', levels: ['Mature', 'X'] },
+]
 
 
 /** Detail-view selection keeps its source so proxy URLs and stars stay scoped. */
@@ -127,6 +139,16 @@ export function TemplateLibrary(props: {
   const [refreshing, setRefreshing] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [cacheAll, setCacheAll] = useState<{ running: boolean; done: number; total: number }>({ running: false, done: 0, total: 0 })
+  /** Civitai maturity filter (client-side over the already pulled list). */
+  const [civitaiFilter, setCivitaiFilter] = useState('all')
+  /** Civitai time window; changing it pulls the first page for that window. */
+  const [civitaiPeriod, setCivitaiPeriod] = useState<CivitaiPeriod>(DEFAULT_CIVITAI_PERIOD)
+  /**
+   * Include Civitai images whose uploader stored no prompt. Off by default so
+   * the library stays a prompt collection; on, the cards mirror the site feed
+   * and prompt-less ones are read-only.
+   */
+  const [includePromptless, setIncludePromptless] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
 
   const list = lists[activeSource]
@@ -144,6 +166,7 @@ export function TemplateLibrary(props: {
       .then(result => {
         setLists(current => ({ ...current, [sourceId]: result }))
         setLoadErrors(current => ({ ...current, [sourceId]: '' }))
+        if (sourceId === 'civitai' && isCivitaiPeriod(result.period)) setCivitaiPeriod(result.period)
       })
       .catch(caught => { setLoadErrors(current => ({ ...current, [sourceId]: errorMessage(caught) })) })
   }, [api])
@@ -213,9 +236,25 @@ export function TemplateLibrary(props: {
   const visibleItems = useMemo<TemplateEntry[]>(() => {
     if (favoritesView) return favoriteItems
     if (recentView) return recents
-    if (searchAll) return TEMPLATE_SOURCES.flatMap(source => (lists[source.id]?.cases ?? []).map(item => ({ sourceId: source.id, item })))
-    return (list?.cases ?? []).map(item => ({ sourceId: activeSource, item }))
-  }, [activeSource, favoriteItems, favoritesView, recentView, recents, searchAll, lists, list])
+    const raw: TemplateEntry[] = searchAll
+      ? TEMPLATE_SOURCES.flatMap(source => (lists[source.id]?.cases ?? []).map(item => ({ sourceId: source.id, item })))
+      : (list?.cases ?? []).map(item => ({ sourceId: activeSource, item }))
+    // Civitai rows are filtered by maturity level in the browser: the host
+    // always pulls every level, so switching the filter is instant.
+    if (searchAll || activeSource === 'civitai') {
+      const levels = CIVITAI_FILTERS.find(entry => entry.id === civitaiFilter)?.levels ?? CIVITAI_LEVELS
+      const byLevel = raw.filter(({ item }) => !CIVITAI_LEVELS.includes(item.category as CivitaiLevel) || levels.includes(item.category as CivitaiLevel))
+      // Prompt-less Civitai images are hidden unless the user opts in; other
+      // sources never carry the marker.
+      return includePromptless ? byLevel : byLevel.filter(({ item }) => !isPromptlessTemplate(item))
+    }
+    return raw
+  }, [activeSource, civitaiFilter, favoriteItems, favoritesView, includePromptless, recentView, recents, searchAll, lists, list])
+  /** Civitai rows in the active list that have no prompt metadata. */
+  const promptlessCount = useMemo(
+    () => (activeSource === 'civitai' ? (list?.cases ?? []).filter(item => isPromptlessTemplate(item)).length : 0),
+    [activeSource, list],
+  )
   const favKeys = useMemo(() => new Set(favorites.map(entry => entry.key)), [favorites])
 
   const categories = useMemo(() => {
@@ -233,6 +272,11 @@ export function TemplateLibrary(props: {
     return visibleItems.filter(({ item }) => {
       if (category !== '' && item.category !== category) return false
       if (needle === '') return true
+      if (isPromptlessTemplate(item)) {
+        // Prompt-less cards only carry a synthetic title/tags, so match those
+        // and the author rather than the internal placeholder marker.
+        return item.title.toLowerCase().includes(needle) || item.sourceLabel.toLowerCase().includes(needle)
+      }
       return item.title.toLowerCase().includes(needle)
         || item.prompt.toLowerCase().includes(needle)
         || item.sourceLabel.toLowerCase().includes(needle)
@@ -264,11 +308,45 @@ export function TemplateLibrary(props: {
     setRefreshing(true)
     setNotice(null)
     try {
-      const result = await api.templatesRefresh(activeSource)
+      const result = await api.templatesRefresh(activeSource, activeSource === 'civitai' ? civitaiPeriod : undefined)
       const reloaded = await api.templatesList(activeSource)
       setLists(current => ({ ...current, [activeSource]: reloaded }))
-      setNotice(tt('templates.refreshed', { count: result.total }))
+      if (activeSource === 'civitai') {
+        if (isCivitaiPeriod(result.period)) setCivitaiPeriod(result.period)
+        setNotice(tt(result.exhausted === true ? 'templates.civitai.refreshedEnd' : 'templates.civitai.refreshed', {
+          total: result.total,
+          added: result.added ?? 0,
+        }))
+      } else {
+        setNotice(tt('templates.refreshed', { count: result.total }))
+      }
     } catch (caught) {
+      setNotice(tt('templates.refreshFailed', { error: errorMessage(caught) }))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  /** Change the Civitai time window and pull its first page right away. */
+  const changeCivitaiPeriod = async (period: CivitaiPeriod): Promise<void> => {
+    if (refreshing || period === civitaiPeriod) return
+    const previous = civitaiPeriod
+    setCivitaiPeriod(period)
+    setRefreshing(true)
+    setNotice(null)
+    try {
+      const result = await api.templatesRefresh('civitai', period)
+      const reloaded = await api.templatesList('civitai')
+      setLists(current => ({ ...current, civitai: reloaded }))
+      if (isCivitaiPeriod(result.period)) setCivitaiPeriod(result.period)
+      setNotice(tt(result.exhausted === true ? 'templates.civitai.refreshedEnd' : 'templates.civitai.refreshed', {
+        total: result.total,
+        added: result.added ?? 0,
+      }))
+    } catch (caught) {
+      // The pull failed: keep the old list and put the selector back so the
+      // next click retries the window the user actually asked for.
+      setCivitaiPeriod(previous)
       setNotice(tt('templates.refreshFailed', { error: errorMessage(caught) }))
     } finally {
       setRefreshing(false)
@@ -329,15 +407,18 @@ export function TemplateLibrary(props: {
   const renderCard = ({ sourceId, item }: TemplateEntry): React.JSX.Element => {
     const key = favoriteKeyOf(sourceId, item)
     const active = favKeys.has(key)
+    const readOnly = isPromptlessTemplate(item)
     return <button
       key={key}
       type="button"
       className={css.card}
+      data-promptless={readOnly ? '' : undefined}
       onClick={() => { setSelected({ sourceId, item }); setCopied(false) }}
     >
       <span className={css.thumbWrap}>
         <TemplateThumb sourceId={sourceId} item={item} />
         {item.featured ? <span className={css.featuredBadge}>{tt('templates.featured')}</span> : null}
+        {readOnly ? <span className={css.promptlessBadge}>{tt('templates.civitai.noPrompt')}</span> : null}
         <FavoriteStar
           active={active}
           title={active ? tt('templates.favoriteRemove') : tt('templates.favoriteAdd')}
@@ -356,6 +437,8 @@ export function TemplateLibrary(props: {
 
   const applySelected = (mode: TemplateApplyMode = 'replace'): void => {
     if (selected === null) return
+    // Prompt-less cards are read-only: never hand their placeholder to the prompt box.
+    if (isPromptlessTemplate(selected.item)) return
     const prompt = selected.item.prompt
     setRecents(rememberTemplate(selected, recents))
     setSelected(null)
@@ -364,6 +447,7 @@ export function TemplateLibrary(props: {
   }
 
   const originLabel = list === undefined ? '' : tt(list.origin === 'refreshed' ? 'templates.origin.refreshed' : 'templates.origin.bundled')
+  const civitaiNotPulled = activeSource === 'civitai' && list !== undefined && list.cases.length === 0
   const activeMeta = TEMPLATE_SOURCES.find(source => source.id === activeSource)!
 
   return createPortal(
@@ -381,7 +465,7 @@ export function TemplateLibrary(props: {
             {specialView ? (
               <span className={css.meta}>{tt(recentView ? 'templates.recentsCount' : 'templates.favoritesCount', { count: recentView ? recents.length : favorites.length })}</span>
             ) : list !== undefined ? (
-              <span className={css.meta}>{tt('templates.meta', { count: searchAll ? visibleItems.length : list.total, origin: searchAll ? tt('templates.allSources') : originLabel })}</span>
+              <span className={css.meta}>{tt('templates.meta', { count: visibleItems.length, origin: searchAll ? tt('templates.allSources') : civitaiNotPulled ? tt('templates.civitai.notPulled') : originLabel })}</span>
             ) : null}
           </span>
           <span className={css.headerActions}>
@@ -445,7 +529,47 @@ export function TemplateLibrary(props: {
             onChange={(event) => { setQuery(event.target.value) }}
           />
           {!specialView ? <select className={css.searchScope} aria-label={tt('templates.searchScope')} value={searchAll ? 'all' : 'current'} onChange={event => { setSearchAll(event.target.value === 'all'); setCategory('') }}><option value="current">{tt('templates.currentSource')}</option><option value="all">{tt('templates.allSources')}</option></select> : null}
+          {!specialView && activeSource === 'civitai' && !searchAll ? (
+            <select
+              className={css.searchScope}
+              data-civitai-period=""
+              aria-label={tt('templates.civitai.period')}
+              title={tt('templates.civitai.periodHint')}
+              value={civitaiPeriod}
+              disabled={refreshing}
+              onChange={event => { const next = event.target.value; if (isCivitaiPeriod(next)) void changeCivitaiPeriod(next) }}
+            >
+              {CIVITAI_PERIODS.map(period => (
+                <option key={period} value={period}>{tt(`templates.civitai.period.${period}` as never)}</option>
+              ))}
+            </select>
+          ) : null}
+          {!specialView && (activeSource === 'civitai' || searchAll) ? (
+            <select
+              className={css.searchScope}
+              data-civitai-level=""
+              aria-label={tt('templates.civitai.level')}
+              title={tt('templates.civitai.levelHint')}
+              value={civitaiFilter}
+              onChange={event => { setCivitaiFilter(event.target.value); setCategory('') }}
+            >
+              {CIVITAI_FILTERS.map(entry => (
+                <option key={entry.id} value={entry.id}>{tt(`templates.civitai.filter.${entry.id}` as never)}</option>
+              ))}
+            </select>
+          ) : null}
           </div>
+          {!specialView && activeSource === 'civitai' && !searchAll ? (
+            <label className={css.promptlessToggle} title={tt('templates.civitai.includePromptlessHint')}>
+              <input
+                type="checkbox"
+                data-civitai-promptless=""
+                checked={includePromptless}
+                onChange={event => { setIncludePromptless(event.target.checked); setCategory('') }}
+              />
+              <span>{tt('templates.civitai.includePromptless', { count: promptlessCount })}</span>
+            </label>
+          ) : null}
           <div className={css.categoryRow}>
             <button
               type="button"
@@ -493,7 +617,18 @@ export function TemplateLibrary(props: {
           ) : null}
 
           {!specialView && !loading && loadError === null && filtered.length === 0 ? (
-            <div className={css.state}>{tt('templates.empty')}</div>
+            <div className={css.state} data-civitai-empty={civitaiNotPulled ? '' : undefined}>
+              {civitaiNotPulled && !searchAll && query.trim() === '' && category === '' ? (
+                <>
+                  <span>{tt('templates.civitai.empty')}</span>
+                  <Button variant="outline" size="sm" disabled={refreshing} onClick={() => { void refresh() }}>
+                    {refreshing ? tt('templates.refreshing') : tt('templates.civitai.pullFirst')}
+                  </Button>
+                </>
+              ) : (
+                tt('templates.empty')
+              )}
+            </div>
           ) : null}
 
           {favoritesView && filtered.length > 0 ? (
@@ -547,26 +682,46 @@ export function TemplateLibrary(props: {
                 ) : null}
               </div>
               {props.appendOnly ? <p className={css.applyHint}>{tt('templates.ecommerceHint')}</p> : null}
-              <pre className={css.detailPrompt}>{selected.item.prompt}</pre>
-              <div className={css.detailActions}>
-                <Button variant="primary" size="md" onClick={() => applySelected(props.appendOnly ? 'append' : 'replace')}>
-                  {tt(props.appendOnly ? 'templates.applyStyle' : props.hasExistingPrompt ? 'templates.replace' : 'templates.use')}
-                </Button>
-                {props.hasExistingPrompt && !props.appendOnly ? <Button variant="outline" size="md" onClick={() => applySelected('append')}>{tt('templates.append')}</Button> : null}
-                <Button variant="outline" size="md" onClick={() => { void copyPrompt(selected.item.prompt) }}>
-                  {copied ? tt('templates.copied') : tt('templates.copy')}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="md"
-                  onClick={() => { toggleFavorite(selected.sourceId, selected.item) }}
-                >
-                  {favKeys.has(favoriteKeyOf(selected.sourceId, selected.item)) ? tt('templates.unfavorite') : tt('templates.favorite')}
-                </Button>
-                <Button variant="outline" size="md" onClick={() => { setSelected(null) }}>
-                  {tt('templates.back')}
-                </Button>
-              </div>
+              {isPromptlessTemplate(selected.item) ? (
+                <>
+                  <p className={css.promptlessNote} data-promptless-note="">{tt('templates.civitai.noPromptHint')}</p>
+                  <div className={css.detailActions}>
+                    <Button
+                      variant="outline"
+                      size="md"
+                      onClick={() => { toggleFavorite(selected.sourceId, selected.item) }}
+                    >
+                      {favKeys.has(favoriteKeyOf(selected.sourceId, selected.item)) ? tt('templates.unfavorite') : tt('templates.favorite')}
+                    </Button>
+                    <Button variant="outline" size="md" onClick={() => { setSelected(null) }}>
+                      {tt('templates.back')}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <pre className={css.detailPrompt}>{selected.item.prompt}</pre>
+                  <div className={css.detailActions}>
+                    <Button variant="primary" size="md" onClick={() => applySelected(props.appendOnly ? 'append' : 'replace')}>
+                      {tt(props.appendOnly ? 'templates.applyStyle' : props.hasExistingPrompt ? 'templates.replace' : 'templates.use')}
+                    </Button>
+                    {props.hasExistingPrompt && !props.appendOnly ? <Button variant="outline" size="md" onClick={() => applySelected('append')}>{tt('templates.append')}</Button> : null}
+                    <Button variant="outline" size="md" onClick={() => { void copyPrompt(selected.item.prompt) }}>
+                      {copied ? tt('templates.copied') : tt('templates.copy')}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="md"
+                      onClick={() => { toggleFavorite(selected.sourceId, selected.item) }}
+                    >
+                      {favKeys.has(favoriteKeyOf(selected.sourceId, selected.item)) ? tt('templates.unfavorite') : tt('templates.favorite')}
+                    </Button>
+                    <Button variant="outline" size="md" onClick={() => { setSelected(null) }}>
+                      {tt('templates.back')}
+                    </Button>
+                  </div>
+                </>
+              )}
             </div>
           </section>
         </div>

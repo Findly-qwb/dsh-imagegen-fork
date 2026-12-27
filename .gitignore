@@ -50,3 +50,6 @@ Thumbs.db
 # Local verification logs
 .qa/
 .test-artifacts/
+
+# Local pre-install plugin backups
+backups/

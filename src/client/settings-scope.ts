@@ -60,6 +60,10 @@ export interface ImageModelGroup {
   name: string
   /** Model aliases configured on this channel, in display order. */
   models: string[]
+  /** Channel API base URL (redacted config keeps it); drives protocol-aware UI options. */
+  apiUrl?: string
+  /** Upstream model ids parallel to `models` (alias index → wire id). */
+  modelIds?: Record<string, string>
 }
 
 /** The fields this plugin's settings card edits. */
@@ -79,6 +83,8 @@ export interface ImageGenConfig {
   promptApiUrl?: string
   promptApiKey?: string
   promptModel?: string
+  /** Optional Civitai API key for the prompt-template library (host-side only). */
+  civitaiApiKey?: string
   /** Channel reused for the chat model; empty means the automatic order. */
   promptChannelId?: string
   /** Budget for downloading one result image, in seconds (10-600). */
@@ -372,7 +378,19 @@ export function imageModelOptions(config: ImageGenConfig | undefined): {
     const models = channel.models
       .map(model => model.alias.trim())
       .filter((alias, index, all) => alias !== '' && all.indexOf(alias) === index)
-    return models.length === 0 ? [] : [{ id: channel.id, name: channel.name.trim() || channel.id, models }]
+    if (models.length === 0) return []
+    const modelIds: Record<string, string> = {}
+    for (const alias of models) {
+      const mapping = channel.models.find(model => model.alias.trim() === alias)
+      modelIds[alias] = (mapping?.id ?? alias).trim() || alias
+    }
+    return [{
+      id: channel.id,
+      name: channel.name.trim() || channel.id,
+      models,
+      ...channel.apiUrl === undefined ? {} : { apiUrl: channel.apiUrl },
+      modelIds,
+    }]
   })
 
   const aliases: string[] = []

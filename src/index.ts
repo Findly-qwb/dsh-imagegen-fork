@@ -400,6 +400,8 @@ export interface Config {
   promptApiKey?: string
   /** Chat model used to expand short image prompts. */
   promptModel?: string
+  /** Optional Civitai API key for the prompt-template library (host-side only). */
+  civitaiApiKey?: string
   /**
    * Image channel that backs the chat model when no custom endpoint is set.
    * Empty means "pick automatically" (the default model's channel, then the
@@ -527,6 +529,7 @@ const configSchema = z.object({
   promptApiKey: z.string().role('secret').default('').volatile(),
   promptModel: z.string().default('').volatile(),
   promptChannelId: z.string().default('').volatile(),
+  civitaiApiKey: z.string().role('secret').default('').volatile(),
   localStoragePath: z.string().default('').volatile(),
   downloadTimeoutSeconds: z.number().default(60).volatile(),
   sidebarTakeover: z.boolean().default(true).volatile(),
@@ -661,6 +664,8 @@ export interface EffectiveConfig {
   promptApiUrl: string
   promptApiKey: string
   promptModel: string
+  /** Optional Civitai API key for the prompt-template library. */
+  civitaiApiKey: string
   /** Channel chosen for the chat model; empty means automatic reuse. */
   promptChannelId: string
   storage: StorageSyncConfig & { enabled: boolean; syncGallery: boolean; syncHistory: boolean }
@@ -826,6 +831,7 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
       promptApiKey: typeof value.promptApiKey === 'string' ? value.promptApiKey.trim() : '',
       promptModel: typeof value.promptModel === 'string' ? value.promptModel.trim() : '',
       promptChannelId: typeof value.promptChannelId === 'string' ? value.promptChannelId.trim() : '',
+      civitaiApiKey: typeof value.civitaiApiKey === 'string' ? value.civitaiApiKey.trim() : '',
       storage: {
         enabled: value.storageEnabled ?? false,
         endpoint: typeof value.storageEndpoint === 'string' ? value.storageEndpoint.trim() : '',
@@ -1246,6 +1252,7 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
           },
           resolveChannels: channelsView,
           resolvePrompt: (override) => resolvePromptEndpoint(resolve(), override),
+          resolveCivitaiKey: () => resolve().civitaiApiKey,
           resolveImageModels: () => {
             const value = resolve()
             return [...new Set(value.channels.flatMap(channel => channel.models.map(model => model.alias)))]

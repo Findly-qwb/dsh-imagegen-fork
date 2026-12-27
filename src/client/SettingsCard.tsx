@@ -88,6 +88,8 @@ export interface ImageGenSettings {
   pptVisualMode?: 'hybrid' | 'regions' | 'text'
   /** Per-page budget in minutes for the local deck pipeline. */
   pptPageBudgetMinutes?: number
+  /** Optional Civitai API key for the prompt-template library (host-side only). */
+  civitaiApiKey?: string
 }
 
 /** What the card renders. */
@@ -125,6 +127,7 @@ export interface ImageGenSettingsCardState extends CardShell {
   pptConcurrency: CardFieldState
   pptVisualMode: CardFieldState
   pptPageBudgetMinutes: CardFieldState
+  civitaiApiKey: CardFieldState
 }
 
 /** Result of probing the configured object storage from the card. */
@@ -190,6 +193,7 @@ export class ImageGenSettingsCardController {
       numberField('pptConcurrency', { min: 1, max: 3 }),
       textField('pptVisualMode'),
       numberField('pptPageBudgetMinutes', { min: 1, max: 120 }),
+      secretField('civitaiApiKey'),
     ], {
       secretSettled: (field) => this.scope.getSecretSetSnapshot(field),
     })
@@ -231,6 +235,7 @@ export class ImageGenSettingsCardController {
       pptConcurrency: this.form.field('pptConcurrency'),
       pptVisualMode: this.form.field('pptVisualMode'),
       pptPageBudgetMinutes: this.form.field('pptPageBudgetMinutes'),
+      civitaiApiKey: this.form.field('civitaiApiKey'),
     }
   }
 
@@ -282,7 +287,7 @@ interface UsageCounters {
   totals: Record<string, number>
 }
 
-type SettingsSectionId = 'channels' | 'prompt' | 'storage' | 'share' | 'skills' | 'general' | null
+type SettingsSectionId = 'channels' | 'prompt' | 'storage' | 'share' | 'skills' | 'templates' | 'general' | null
 
 /**
  * One settings group card: a title row, one line of explanation, then content.
@@ -374,7 +379,7 @@ const PLUGINS_TAB_GROUPS: Record<PluginsTabId, ReadonlyArray<Exclude<SettingsSec
   storage: ['storage'],
   share: ['share'],
   skills: ['skills'],
-  general: ['general'],
+  general: ['templates', 'general'],
 }
 
 /** Props the shared surface needs: the slot's inject face plus the locale seat. */
@@ -437,6 +442,8 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
   const [promptProbeSource, setPromptProbeSource] = useState<PromptProbeSource | null>(null)
   const [shareTesting, setShareTesting] = useState(false)
   const [shareTestResult, setShareTestResult] = useState<'ok' | 'failed' | null>(null)
+  const [civitaiTesting, setCivitaiTesting] = useState(false)
+  const [civitaiTestResult, setCivitaiTestResult] = useState<string | null>(null)
   const [storageTesting, setStorageTesting] = useState(false)
   const [storageTestResult, setStorageTestResult] = useState<string | null>(null)
   const [skillProbing, setSkillProbing] = useState(false)
@@ -791,6 +798,7 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
   }
   const shareKeyStored = props.secretSet('shareImgBBKey')
   const shareSummary = t(shareKeyStored ? 'settings.summaryEnabled' : 'settings.summaryNotConfigured')
+  const civitaiKeyStored = props.secretSet('civitaiApiKey')
   const storageSummary = state.storageEnabled.text === 'true' ? t('settings.summaryEnabled') : t('settings.summaryDisabled')
   const skillsSummary = state.skillsEnabled.text === 'false' ? t('settings.summaryDisabled') : t('settings.summaryEnabled')
   const generalSummary = state.enabled.text === 'false' ? t('settings.summaryDisabled') : t('settings.summaryEnabled')
@@ -804,6 +812,7 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
     { id: 'storage', label: t('settings.summaryStorageLabel'), value: storageSummary, tone: state.storageEnabled.text === 'true' ? 'ready' : 'neutral' },
     { id: 'share', label: t('share.settings'), value: shareSummary, tone: shareKeyStored ? 'ready' : 'neutral' },
     { id: 'skills', label: t('settings.summarySkillsLabel'), value: skillsSummary, tone: state.skillsEnabled.text === 'false' ? 'neutral' : 'ready' },
+    { id: 'templates', label: t('settings.summaryTemplatesLabel'), value: civitaiKeyStored ? t('settings.civitaiKeySaved') : t('settings.civitaiKeyAnonymous'), tone: 'neutral' },
     { id: 'general', label: t('settings.summaryGeneralLabel'), value: generalSummary, tone: state.enabled.text === 'false' ? 'attention' : 'ready' },
   ]
   /** The sub-tab the Plugins surface shows; prompt enhancement lives under channels. */
@@ -816,7 +825,7 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
   const groupExpanded = (id: Exclude<SettingsSectionId, null>): boolean => isTabs ? tabGroups.includes(id) : activeSection === id
   /** Jump to a group: the settings page toggles it, the Plugins tab selects its tab. */
   const openGroup = (id: Exclude<SettingsSectionId, null>): void => {
-    if (isTabs) { setActiveSection(id === 'prompt' ? 'channels' : id); return }
+    if (isTabs) { setActiveSection(id === 'prompt' ? 'channels' : id === 'templates' ? 'general' : id); return }
     setActiveSection(activeSection === id ? null : id)
   }
   const notWritable = !state.writable ? <p className={css.readOnly} role="status">{t('settings.readOnly')}</p> : null
@@ -1497,6 +1506,59 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
         onEdit={(text) => { props.edit('sidebarTakeover', text) }}
         onReset={() => { props.resetField('sidebarTakeover') }}
       />
+      </SettingsGroup>
+
+      <SettingsGroup
+        id="templates"
+        title={t('settings.templatesTitle')}
+        hint={t('settings.templatesHint')}
+        summary={civitaiKeyStored ? t('settings.civitaiKeySaved') : t('settings.civitaiKeyAnonymous')}
+        tone={civitaiKeyStored ? 'ready' : 'neutral'}
+        hidden={!groupVisible('templates')}
+        expanded={groupExpanded('templates')}
+        collapsible={!isTabs}
+        onToggle={() => { openGroup('templates') }}
+      >
+        <ValueField
+          id="dsh-imagegen-settings-civitai-apikey"
+          label={t('settings.civitaiApiKey')}
+          hint={t('settings.civitaiApiKeyHint')}
+          placeholder={civitaiKeyStored ? '••••••••' : '可选：Civitai API Key'}
+          secret
+          {...fieldProps}
+          {...state.civitaiApiKey}
+          overridden={false}
+          canClear={civitaiKeyStored}
+          clearLabel={t('settings.civitaiKeyClear')}
+          onEdit={(text) => { props.edit('civitaiApiKey', text); setCivitaiTestResult(null) }}
+          onClear={() => { props.resetField('civitaiApiKey'); setCivitaiTestResult(null) }}
+          onReset={() => { props.resetField('civitaiApiKey'); setCivitaiTestResult(null) }}
+        />
+        <p className={css.hint}>{t('settings.civitaiKeyHint')}</p>
+        <div className={css.modelSummary}>
+          <button
+            type="button"
+            className={css.addModel}
+            disabled={disabled || civitaiTesting || (!civitaiKeyStored && state.civitaiApiKey.text.trim() === '')}
+            title={t('settings.civitaiTestHint')}
+            onClick={() => {
+              setCivitaiTesting(true)
+              setCivitaiTestResult(null)
+              void props.save().then(async saved => {
+                if (!saved) { setCivitaiTestResult(t('settings.saveFailed')); return }
+                const response = await fetch('/api/dsh-imagegen/templates/civitai/test', { method: 'POST' })
+                const body = await response.json() as { ok?: boolean; username?: string; message?: string }
+                if (body.ok === true) setCivitaiTestResult(t('settings.civitaiTestOk', { username: body.username ?? '' }))
+                else setCivitaiTestResult(t('settings.civitaiTestFailed', { error: body.message ?? `HTTP ${response.status}` }))
+              }).catch(caught => {
+                setCivitaiTestResult(t('settings.civitaiTestFailed', { error: caught instanceof Error ? caught.message : String(caught) }))
+              }).finally(() => { setCivitaiTesting(false) })
+            }}
+          >
+            {civitaiTesting ? t('settings.civitaiTesting') : t('settings.civitaiTest')}
+          </button>
+          {civitaiTestResult !== null ? <p className={css.hint} role="status">{civitaiTestResult}</p> : null}
+        </div>
       </SettingsGroup>
       <div className={css.footer} ref={commitBarRef}>
         <span className={css.footerStatus} data-state={state.dirty ? 'dirty' : 'saved'} role="status">
