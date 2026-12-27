@@ -18,7 +18,10 @@ import type { SubscriptionManager } from './subscription/manager.ts'
 import { pickImageMetadata } from './image-metadata.ts'
 import { imageDimensions } from './image-dimensions.ts'
 import { ImageShareError, MAX_SHARE_IMAGE_BYTES, SHARE_PROBE_IMAGE, uploadSharedImage } from './image-share.ts'
-import { SHARE_API } from './protocol.ts'
+import { SHARE_API, LORA_PREVIEW_API, isModelScopeInference } from './protocol.ts'
+import { fetchModelScopeLoraInfo } from './modelscope-lora-info.ts'
+import { loraPreviewKey, previewDataUrl, readLoraPreview, saveLoraPreview, type LoraPreview } from './lora-preview-store.ts'
+import { normalizeModelScopeLoras } from './modelscope-loras.ts'
 import { isLoopbackRequest, remoteSettingsMutationAllowed, requestAccessRejection, type RemoteAccess, type RemoteAccessConnection } from './remote-access.ts'
 import type { UpstreamConfig } from './engine.ts'
 import { PromptConfigError, enhancePrompt, listImageModels, listPromptModels, polishPrompt, type PromptEndpoint, type PromptEndpointOverride } from './prompt-enhancer.ts'
@@ -33,13 +36,13 @@ import { appendGallery, clearGallery, GalleryFolderError, listGallery, listGalle
 import type { GalleryContents, GalleryFolderAction, GalleryPlacement } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
 import { buildFilePreview } from './file-preview.ts'
-import { listTemplates, readTemplateImage, refreshTemplates, sampleTemplates } from './templates-store.ts'
+import { listTemplates, readTemplateImage, refreshCivitaiSource, refreshTemplates, sampleTemplates } from './templates-store.ts'
 import { addTemplateFavorite, listTemplateFavorites, removeTemplateFavorite } from './template-favorites.ts'
 import { testStorage, type StorageSyncConfig } from './storage-sync.ts'
 import { checkForUpdate, CURRENT_VERSION, installUpdate, updateInstallTarget, type UpdateHostContext } from './updater.ts'
 import { IMAGE_PRESETS } from './presets.ts'
 import { clearDiagnostics, listDiagnostics } from './diagnostics-store.ts'
-import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DEFAULT_TEMPLATE_SOURCE_ID, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, isTemplateSourceId, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
+import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DEFAULT_TEMPLATE_SOURCE_ID, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, isCivitaiPeriod, isTemplateSourceId, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView, type TemplateFavorite, type CivitaiPeriod, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
 
 /** Cap on JSON request bodies (settings ops and generate payloads are small). */
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024
@@ -171,10 +174,12 @@ export interface ImageGenRoutesDeps {
   /** Overrideable template-library backend, primarily for host integration tests. */
   templates?: {
     list: (sourceId: string) => Promise<TemplateListResult>
-    refresh: (sourceId: string) => Promise<TemplateRefreshResult>
+    refresh: (sourceId: string, options?: { apiKey?: string; period?: CivitaiPeriod }) => Promise<TemplateRefreshResult>
     sample: (count: number) => Promise<TemplateSample[]>
     readImage: (sourceId: string, file: string) => Promise<{ data: Buffer; mime: string } | undefined>
   }
+  /** Optional Civitai credential for the template refresh (host-side only). */
+  resolveCivitaiKey?: () => string
   /** Overrideable template-favorites backend, primarily for host integration tests. */
   favorites?: {
     list: () => Promise<TemplateFavorite[]>
@@ -384,6 +389,7 @@ function parseGenerateRequest(body: Record<string, unknown>): GenerateRequest | 
     : []
   const canvas = parseCanvasMeta(body.canvas)
   const refName = sanitizeRefName(body.refName)
+  const loras = normalizeModelScopeLoras(body.loras)
   return {
     mode: body.mode === 'edit' ? 'edit' : 'text',
     model: typeof body.model === 'string' ? body.model : '',
@@ -405,6 +411,7 @@ function parseGenerateRequest(body: Record<string, unknown>): GenerateRequest | 
     ...typeof body.comparisonId === 'string' && body.comparisonId !== '' ? { comparisonId: body.comparisonId } : {},
     ...comparisonModels.length > 1 ? { comparisonModels } : {},
     ...canvas === undefined ? {} : { canvas },
+    ...loras.length > 0 ? { loras } : {},
     ...body.workflow === 'ecommerce' ? { workflow: 'ecommerce' as const } : {},
     ...typeof body.projectId === 'string' && body.projectId !== '' ? { projectId: body.projectId } : {},
     ...typeof body.projectName === 'string' && body.projectName !== '' ? { projectName: body.projectName } : {},
@@ -646,7 +653,13 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
   const canvas = deps.canvas ?? canvasStore
   const templates = deps.templates ?? {
     list: listTemplates,
-    refresh: refreshTemplates,
+    refresh: async (sourceId: string, options?: { apiKey?: string; period?: CivitaiPeriod }): Promise<TemplateRefreshResult> => {
+      if (sourceId === 'civitai') {
+        const pulled = await refreshCivitaiSource({ apiKey: options?.apiKey, period: options?.period })
+        return { sourceId, total: pulled.total, fetchedAt: pulled.fetchedAt, added: pulled.added, period: pulled.period, promptless: pulled.promptless, ...pulled.exhausted === true ? { exhausted: true } : {} }
+      }
+      return await refreshTemplates(sourceId)
+    },
     sample: sampleTemplates,
     readImage: readTemplateImage,
   }
@@ -2242,7 +2255,12 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           return
         }
         try {
-          const result = await templates.refresh(sourceId)
+          // The Civitai key stays host-side: only the host resolves it, the
+          // browser never sends or sees it.
+          const apiKey = sourceId === 'civitai' ? deps.resolveCivitaiKey?.() ?? '' : undefined
+          const rawPeriod = body?.period
+          const period = isCivitaiPeriod(rawPeriod) ? rawPeriod : undefined
+          const result = await templates.refresh(sourceId, apiKey === undefined && period === undefined ? undefined : { ...apiKey === undefined ? {} : { apiKey }, ...period === undefined ? {} : { period } })
           writeJson(res, 200, { ok: true, ...result })
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'templates-refresh-failed', message: messageOf(error) })
@@ -2394,6 +2412,134 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           writeJson(res, 200, { ok: true, path: dir })
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'data-folder-failed', message: messageOf(error) })
+        }
+      },
+    },
+    // -------------------------------------- Civitai account: verify API key
+    {
+      kind: 'exact',
+      path: '/api/dsh-imagegen/templates/civitai/test',
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const apiKey = (deps.resolveCivitaiKey?.() ?? '').trim()
+        if (apiKey === '') {
+          writeJson(res, 200, { ok: false, code: 'civitai-key-missing', message: '未配置 Civitai API Key；匿名也可拉取全部分级内容' })
+          return
+        }
+        try {
+          const response = await fetch('https://civitai.red/api/v1/me', {
+            headers: { authorization: `Bearer ${apiKey}` },
+            signal: AbortSignal.timeout(20_000),
+          })
+          if (response.status === 401) {
+            writeJson(res, 200, { ok: false, code: 'civitai-key-invalid', message: 'API Key 无效或已失效' })
+            return
+          }
+          if (!response.ok) {
+            writeJson(res, 200, { ok: false, code: 'civitai-test-failed', message: `Civitai 返回 HTTP ${response.status}` })
+            return
+          }
+          const body = await response.json() as { username?: unknown; id?: unknown }
+          writeJson(res, 200, { ok: true, username: typeof body.username === 'string' ? body.username : '', id: typeof body.id === 'number' ? body.id : undefined })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'civitai-test-failed', message: messageOf(error) })
+        }
+      },
+    },
+    // --------------------------------- ModelScope LoRA info & preview sample
+    {
+      kind: 'exact',
+      path: LORA_PREVIEW_API.info,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const channelId = typeof body?.channelId === 'string' ? body.channelId : ''
+        const id = typeof body?.id === 'string' ? body.id.trim().slice(0, 200) : ''
+        const view = channelViewOf()
+        const channel = view.channels.find(candidate => candidate.id === channelId)
+        const apiUrl = channel?.apiUrl ?? ''
+        const info = await fetchModelScopeLoraInfo(apiUrl, id)
+        if (info === undefined) {
+          writeJson(res, 200, { ok: false, code: 'lora-info-unavailable', message: '无法从 ModelScope 获取该 LoRA 的信息' })
+          return
+        }
+        writeJson(res, 200, { ok: true, info })
+      },
+    },
+    {
+      kind: 'exact',
+      path: LORA_PREVIEW_API.get,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const channelId = typeof body?.channelId === 'string' ? body.channelId.slice(0, 200) : ''
+        const upstream = typeof body?.upstream === 'string' ? body.upstream.slice(0, 300) : ''
+        const prompt = typeof body?.prompt === 'string' ? body.prompt : ''
+        const loras = normalizeModelScopeLoras(body?.loras)
+        if (loras.length === 0 || upstream === '' || prompt.length > 2000) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'loras and upstream are required' })
+          return
+        }
+        const key = loraPreviewKey(channelId, upstream, loras, prompt)
+        const preview = await readLoraPreview(key)
+        writeJson(res, 200, { ok: true, preview: preview ?? null })
+      },
+    },
+    {
+      kind: 'exact',
+      path: LORA_PREVIEW_API.run,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const channelId = typeof body?.channelId === 'string' ? body.channelId.slice(0, 200) : ''
+        const upstream = typeof body?.upstream === 'string' ? body.upstream.slice(0, 300) : ''
+        const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : ''
+        const loras = normalizeModelScopeLoras(body?.loras)
+        if (loras.length === 0 || upstream === '' || prompt === '' || prompt.length > 2000) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'loras, upstream and prompt are required' })
+          return
+        }
+        const force = body?.force === true
+        const key = loraPreviewKey(channelId, upstream, loras, prompt)
+        const cached = force ? undefined : await readLoraPreview(key)
+        if (cached !== undefined) {
+          writeJson(res, 200, { ok: true, preview: cached, cached: true })
+          return
+        }
+        const view = channelViewOf()
+        const channel = view.channels.find(candidate => candidate.id === channelId)
+        if (channel === undefined || !isModelScopeInference(channel.apiUrl)) {
+          writeJson(res, 200, { ok: false, code: 'lora-preview-channel', message: '试效果仅支持 ModelScope 渠道' })
+          return
+        }
+        const alias = channel.models.find(model => model.id.trim() === upstream)?.alias
+        if (alias === undefined) {
+          writeJson(res, 200, { ok: false, code: 'lora-preview-model', message: '当前渠道未配置该上游模型' })
+          return
+        }
+        try {
+          const result = await runtime.generateWithoutHistory({
+            mode: 'text',
+            model: alias,
+            channelId: channel.id,
+            prompt,
+            size: '1:1',
+            quality: '1k',
+            detail: '',
+            n: 1,
+            loras,
+          })
+          const image = result.images[0]
+          const dataUrl = image === undefined ? undefined : previewDataUrl(image.b64)
+          if (dataUrl === undefined) {
+            writeJson(res, 200, { ok: false, code: 'lora-preview-empty', message: '上游没有返回图片' })
+            return
+          }
+          const preview: LoraPreview = { dataUrl, loras: loras.map(item => item.id), prompt, createdAt: Date.now() }
+          await saveLoraPreview(key, preview)
+          writeJson(res, 200, { ok: true, preview, cached: false })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'lora-preview-failed', message: messageOf(error) })
         }
       },
     },

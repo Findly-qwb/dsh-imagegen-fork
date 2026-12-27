@@ -51,6 +51,15 @@ export class ImageGenerationRuntime {
   }
 
   async run(request: GenerateRequest, signal?: AbortSignal): Promise<GenerateResult> {
+    return this.generate(request, signal, true)
+  }
+
+  /** Generate without writing a history entry (used for cached LoRA preview samples). */
+  async generateWithoutHistory(request: GenerateRequest, signal?: AbortSignal): Promise<GenerateResult> {
+    return this.generate(request, signal, false)
+  }
+
+  private async generate(request: GenerateRequest, signal: AbortSignal | undefined, persistHistory: boolean): Promise<GenerateResult> {
     const view = this.resolve()
     const channel = view.channels.find(candidate => candidate.id === request.channelId)
       ?? view.channels.find(candidate => candidate.id === view.defaultChannelId)
@@ -70,6 +79,7 @@ export class ImageGenerationRuntime {
     }
     const historyId = randomUUID()
     result.images = result.images.map((image, index) => ({ ...image, historyId, historyImageIndex: index }))
+    if (!persistHistory) return result
     try {
       const history = await this.history.append({
         id: historyId,
@@ -96,6 +106,7 @@ export class ImageGenerationRuntime {
         ...request.channel === undefined ? {} : { channel: request.channel },
         ...request.comparisonId === undefined ? {} : { comparisonId: request.comparisonId },
         ...request.comparisonModels === undefined ? {} : { comparisonModels: request.comparisonModels },
+        ...request.loras === undefined ? {} : { loras: request.loras },
         ...request.workflow === undefined ? {} : { workflow: request.workflow },
         ...request.projectId === undefined ? {} : { projectId: request.projectId },
         ...request.projectName === undefined ? {} : { projectName: request.projectName },

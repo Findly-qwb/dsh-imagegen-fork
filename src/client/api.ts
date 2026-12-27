@@ -3,7 +3,7 @@
  * data access path the panel uses — plain fetch, same origin.
  */
 
-import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type TemplateCase, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample, type UpdateInfo } from '../protocol.ts'
+import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, LORA_PREVIEW_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type TemplateCase, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample, type UpdateInfo } from '../protocol.ts'
 import { SHARE_API } from '../protocol.ts'
 import type { GalleryContents, GalleryFolderAction, GalleryPlacement } from '../protocol.ts'
 import { activeImageGenLanguage } from './helpers.ts'
@@ -57,6 +57,25 @@ export class ImageGenApi {
 
   async testImageSharing(): Promise<void> {
     await readEnvelope<{ ok: true }>(await fetch(SHARE_API.test, { method: 'POST' }))
+  }
+
+  /** Public ModelScope model-card details for one LoRA (no API key sent). */
+  async loraInfo(channelId: string, id: string): Promise<import('../modelscope-lora-info.ts').ModelScopeLoraInfo | undefined> {
+    const response = await fetch(LORA_PREVIEW_API.info, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ channelId, id }) })
+    const body = await readEnvelope<{ ok: true; info: import('../modelscope-lora-info.ts').ModelScopeLoraInfo | undefined }>(response)
+    return body.info
+  }
+
+  /** Read a cached LoRA preview sample, if one was generated before. */
+  async loraPreviewGet(payload: { channelId: string, upstream: string, loras: Array<{ id: string, weight: number }>, prompt: string }): Promise<import('../lora-preview-store.ts').LoraPreview | null> {
+    const response = await fetch(LORA_PREVIEW_API.get, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+    return (await readEnvelope<{ ok: true; preview: import('../lora-preview-store.ts').LoraPreview | null }>(response)).preview
+  }
+
+  /** Generate (or return cached) LoRA preview sample through the host runtime. */
+  async loraPreviewRun(payload: { channelId: string, upstream: string, loras: Array<{ id: string, weight: number }>, prompt: string }, force = false): Promise<{ preview: import('../lora-preview-store.ts').LoraPreview, cached: boolean }> {
+    const response = await fetch(LORA_PREVIEW_API.run, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...payload, force }) })
+    return readEnvelope<{ ok: true; preview: import('../lora-preview-store.ts').LoraPreview, cached: boolean }>(response)
   }
   async pptRun(request: Omit<PptRunRequest, 'language'>): Promise<CanvasSkillTask> {
     const response = await fetch(CANVAS_SKILL_API.pptRun, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...request, language: activeImageGenLanguage() }) })
@@ -569,14 +588,27 @@ export class ImageGenApi {
       origin: body.origin,
       repository: body.repository,
       fetchedAt: body.fetchedAt,
+      ...body.period === undefined ? {} : { period: body.period },
     }
   }
 
   /** Re-download one template source's list from its upstream mirror (host-side). */
-  async templatesRefresh(sourceId: string): Promise<TemplateRefreshResult> {
-    const response = await fetch(TEMPLATES_API.refresh, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: sourceId }) })
+  async templatesRefresh(sourceId: string, period?: string): Promise<TemplateRefreshResult> {
+    const response = await fetch(TEMPLATES_API.refresh, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(period === undefined ? { source: sourceId } : { source: sourceId, period }),
+    })
     const body = await readEnvelope<TemplateRefreshResult & { ok: true }>(response)
-    return { sourceId: body.sourceId, total: body.total, fetchedAt: body.fetchedAt }
+    return {
+      sourceId: body.sourceId,
+      total: body.total,
+      fetchedAt: body.fetchedAt,
+      ...body.added === undefined ? {} : { added: body.added },
+      ...body.exhausted === undefined ? {} : { exhausted: body.exhausted },
+      ...body.period === undefined ? {} : { period: body.period },
+      ...body.promptless === undefined ? {} : { promptless: body.promptless },
+    }
   }
 
   /** Draw random cases across every source (studio inspiration wall). */

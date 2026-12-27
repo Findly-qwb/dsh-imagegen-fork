@@ -13,6 +13,8 @@
  */
 
 import { ALL_IMAGE_RATIOS, describeModel } from '../model-catalog.ts'
+import { qualityOptionsForModels, type ModelQualityTarget } from '../model-size.ts'
+import { normalizeModelScopeLoras } from '../modelscope-loras.ts'
 
 /** Aspect-ratio vocabulary, in display order (auto = let the model decide). */
 export const GENERATION_SIZES = ['auto', ...ALL_IMAGE_RATIOS] as const
@@ -22,10 +24,16 @@ export const GENERATION_QUALITIES = ['auto', '1k', '2k', '4k', '8k'] as const
 export type GenerationQuality = typeof GENERATION_QUALITIES[number]
 
 /** Quality choices shared by one run. 8K is only offered when every target
- *  model documents it; the rest keep the historical 1K/2K/4K options. */
+ *  model documents it; ModelScope targets drop to the tiers their `size`
+ *  contract actually honors (no 4K/8K). */
 export function qualityOptionsFor(models: readonly string[]): readonly GenerationQuality[] {
   const supports8k = models.length > 0 && models.every(model => describeModel(model).qualityTiers.includes('8K'))
   return GENERATION_QUALITIES.filter(option => option !== '8k' || supports8k)
+}
+
+/** Protocol-aware quality choices for resolved run targets (upstream id + channel URL). */
+export function qualityOptionsForTargets(targets: readonly ModelQualityTarget[]): readonly GenerationQuality[] {
+  return qualityOptionsForModels(targets) as readonly GenerationQuality[]
 }
 
 /** Detail passthrough levels ('' = omit the field). */
@@ -71,6 +79,8 @@ export interface GenerationSettings {
   channelId: string
   compareEnabled: boolean
   compareModels: string[]
+  /** Selected ModelScope LoRAs per target (channelId + '\0' + alias), omitted when empty. */
+  modelScopeLoras?: Record<string, Array<{ id: string, weight: number }>>
 }
 
 /** The selection a first-time visitor starts from. */
@@ -145,6 +155,14 @@ function sanitize(raw: unknown): GenerationSettings {
   if (Array.isArray(record.compareModels)) {
     settings.compareModels = [...new Set(record.compareModels
       .filter((key): key is string => typeof key === 'string' && compareChoice(key) !== undefined))]
+  }
+  if (typeof record.modelScopeLoras === 'object' && record.modelScopeLoras !== null && !Array.isArray(record.modelScopeLoras)) {
+    const loras: Record<string, Array<{ id: string, weight: number }>> = {}
+    for (const [model, value] of Object.entries(record.modelScopeLoras as Record<string, unknown>)) {
+      const clean = normalizeModelScopeLoras(value)
+      if (clean.length > 0) loras[model] = clean
+    }
+    if (Object.keys(loras).length > 0) settings.modelScopeLoras = loras
   }
   // A remembered model without a comparison list keeps the current model
   // selectable when compare is switched on later.

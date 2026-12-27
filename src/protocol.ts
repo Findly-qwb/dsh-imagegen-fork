@@ -366,6 +366,13 @@ export const TEMPLATE_SOURCES: TemplateSourceMeta[] = [
     description: 'EvoLink 整理的 GPT Image 2 电商、广告、人像、海报、角色与 UI 案例',
     refreshable: false,
   },
+  {
+    id: 'civitai',
+    label: 'Civitai',
+    homepage: 'https://civitai.red/',
+    description: 'civitai.red 图片信息流（Most Reactions，可按今日/本周/本月/今年/全部时间切换，按游标增量拉取，含 NSFW）',
+    refreshable: true,
+  },
 ]
 
 /** Default source id when a request does not name one (legacy clients). */
@@ -374,6 +381,29 @@ export const DEFAULT_TEMPLATE_SOURCE_ID = TEMPLATE_SOURCES[0]!.id
 /** True when the id names a registered template source. */
 export function isTemplateSourceId(id: string): boolean {
   return TEMPLATE_SOURCES.some(source => source.id === id)
+}
+
+/** Civitai feed time windows, in menu order (matches the site's period menu). */
+export const CIVITAI_PERIODS = ['Day', 'Week', 'Month', 'Year', 'AllTime'] as const
+export type CivitaiPeriod = typeof CIVITAI_PERIODS[number]
+/** Default window: what civitai.red/images shows before the user changes it. */
+export const DEFAULT_CIVITAI_PERIOD: CivitaiPeriod = 'Week'
+/** True when a value names one of the Civitai feed time windows. */
+export function isCivitaiPeriod(value: unknown): value is CivitaiPeriod {
+  return typeof value === 'string' && (CIVITAI_PERIODS as readonly string[]).includes(value)
+}
+
+/**
+ * Prompt value of a Civitai image that carries no generation prompt (closed
+ * tools such as Krea 2 / OpenAI / MiniMax). The stored list keeps these images
+ * so the library mirrors the site feed one-to-one; the browser hides them
+ * unless the user opts in, and shows them as read-only cards. The value is
+ * never inserted into a prompt box.
+ */
+export const CIVITAI_PROMPTLESS_PREFIX = 'civitai-promptless:'
+/** True when a template case is an image without generation prompt metadata. */
+export function isPromptlessTemplate(item: Pick<TemplateCase, 'prompt'>): boolean {
+  return item.prompt.startsWith(CIVITAI_PROMPTLESS_PREFIX)
 }
 
 /** One prompt-library case as the browser consumes it. */
@@ -416,6 +446,8 @@ export interface TemplateListResult {
   repository: string
   /** ISO time of the last successful refresh / bundle snapshot. */
   fetchedAt: string
+  /** Civitai only: the time window the stored list was pulled for. */
+  period?: string
 }
 
 /** Template-library refresh outcome (one source). */
@@ -423,6 +455,14 @@ export interface TemplateRefreshResult {
   sourceId: string
   total: number
   fetchedAt: string
+  /** Civitai only: new cases merged by this pull. */
+  added?: number
+  /** Civitai only: true when the feed returned no further cursor. */
+  exhausted?: boolean
+  /** Civitai only: the time window this pull ran for. */
+  period?: string
+  /** Civitai only: how many stored cases carry no prompt (read-only cards). */
+  promptless?: number
 }
 
 /** One random inspiration pick served to the studio's empty state. */
@@ -707,6 +747,13 @@ export interface ReversePromptResult {
 }
 
 /** Loopback prompt-reverse endpoint (mirrors the deck's standalone route). */
+/** Same-origin routes for ModelScope LoRA info and cached preview samples. */
+export const LORA_PREVIEW_API = {
+  info: '/api/dsh-imagegen/lora/info',
+  get: '/api/dsh-imagegen/lora/preview/get',
+  run: '/api/dsh-imagegen/lora/preview/run',
+} as const
+
 export const REVERSE_PROMPT_API = {
   run: '/api/dsh-imagegen/reverse-prompt',
 } as const
@@ -1177,6 +1224,8 @@ export interface GenerateRequest extends EcommerceTaskMeta, IterationMeta {
   comparisonModels?: string[]
   /** Optional canvas lineage metadata. */
   canvas?: CanvasTaskMeta
+  /** LoRAs selected for a ModelScope API-Inference run (id + weight). */
+  loras?: Array<{ id: string, weight: number }>
 }
 
 /** One generated image, normalized host-side to base64 so the browser never
@@ -1410,6 +1459,8 @@ export interface HistoryEntry extends EcommerceTaskMeta, IterationMeta {
   comparisonId?: string
   /** Model aliases included in the comparison run. */
   comparisonModels?: string[]
+  /** LoRAs selected when this history entry was generated. */
+  loras?: Array<{ id: string, weight: number }>
   /** User-created history category; absent means uncategorized. */
   categoryId?: string
   canvas?: CanvasTaskMeta
@@ -1438,6 +1489,6 @@ export interface HistoryEntryInput extends EcommerceTaskMeta, IterationMeta {
   comparisonId?: string
   /** Model aliases included in the comparison run. */
   comparisonModels?: string[]
+  loras?: Array<{ id: string, weight: number }>
   canvas?: CanvasTaskMeta
 }
-

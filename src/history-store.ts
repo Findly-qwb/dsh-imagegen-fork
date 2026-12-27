@@ -69,6 +69,7 @@ interface StoredEntry {
   channel?: string
   comparisonId?: string
   comparisonModels?: string[]
+  loras?: Array<{ id: string, weight: number }>
   categoryId?: string
   workflow?: 'ecommerce'
   projectId?: string
@@ -310,6 +311,7 @@ function toWire(entry: StoredEntry): HistoryEntry {
     ...entry.channelId === undefined ? {} : { channelId: entry.channelId },
     ...entry.comparisonId === undefined ? {} : { comparisonId: entry.comparisonId },
     ...entry.comparisonModels === undefined ? {} : { comparisonModels: entry.comparisonModels },
+    ...entry.loras === undefined ? {} : { loras: entry.loras },
     ...entry.categoryId === undefined ? {} : { categoryId: entry.categoryId },
     ...entry.tags === undefined ? {} : { tags: entry.tags },
     ...entry.workflow === undefined ? {} : { workflow: entry.workflow },
@@ -527,6 +529,7 @@ export async function appendHistory(input: HistoryEntryInput): Promise<HistoryEn
       ...input.channel === undefined ? {} : { channel: input.channel },
       ...input.comparisonId === undefined ? {} : { comparisonId: input.comparisonId },
       ...input.comparisonModels === undefined ? {} : { comparisonModels: input.comparisonModels },
+      ...input.loras === undefined ? {} : { loras: input.loras },
       ...input.workflow === undefined ? {} : { workflow: input.workflow },
       ...input.projectId === undefined ? {} : { projectId: input.projectId },
       ...input.projectName === undefined ? {} : { projectName: input.projectName },

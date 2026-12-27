@@ -14,6 +14,8 @@ import { imageDimensions } from './image-dimensions.ts'
 import { describeModel, familyIdOf, geminiImageSizeCap, isNanoBanana3, modelFamily, promptCharLimit } from './model-catalog.ts'
 import { EDIT_REFERENCE_MAX_BYTES, EDIT_REFERENCE_TOTAL_BYTES, upstreamEditReferenceLimit, usesJsonGenerationEdits } from './edit-reference-policy.ts'
 import { validImageExtraBody, type ImageExtraBody } from './image-extra-body.ts'
+import { modelscopeSizeFor } from './model-size.ts'
+import { modelScopeLoraPayload } from './modelscope-loras.ts'
 import { bodyByteLength, excerptOf, networkErrorFields, readResponseExcerpt, readResponseText, recordDiagnostic, type DiagnosticPhase } from './diagnostics-store.ts'
 
 /** The upstream credentials the panel's settings card configures. */
@@ -496,12 +498,22 @@ function effectiveParams(request: GenerateRequest, upstream: UpstreamConfig): {
   response_format?: string
   watermark?: boolean
   prompt_extend?: boolean
+  loras?: string | Record<string, number>
 } {
   const model = wireModel(request)
   const capabilities = describeModel(model)
   const preferences = {
     ...capabilities.supportsWatermarkToggle && typeof upstream.watermark === 'boolean' ? { watermark: upstream.watermark } : {},
     ...capabilities.supportsPromptExtend && typeof upstream.promptExtend === 'boolean' ? { prompt_extend: upstream.promptExtend } : {},
+  }
+  // ModelScope API-Inference speaks its own, narrower Images contract: only a
+  // literal `size: "WxH"` string (no `quality`, no `detail`), with a per-model
+  // resolution ceiling. Derive the real pixels from the panel's ratio + tier so
+  // picking 2K actually yields a 2K-sized image instead of an ignored field.
+  if (isModelScopeInference(upstream.apiUrl.trim())) {
+    const size = modelscopeSizeFor(model, request.size, request.quality)
+    const loras = modelScopeLoraPayload(request.loras ?? [])
+    return { model, ...size === undefined ? {} : { size }, ...loras === undefined ? {} : { loras }, ...preferences }
   }
   // SenseNova accepts JSON for both generation and edits; it has no OpenAI
   // quality/detail dials. Use aligned pixels and let the host retain base64.
@@ -1047,6 +1059,7 @@ function applyImageExtraBody(body: Record<string, unknown> | FormData, extra: Im
         || (['gpt-image', 'sensenova', 'seedream'].includes(family) && explicit.includes('quality'))))
       || (['quality', 'image_size', 'resolution'].includes(key) && explicit.includes('quality'))
       || (key === 'detail' && explicit.includes('detail'))
+      || (key === 'loras' && Array.isArray(request.loras) && request.loras.length > 0)
     if (alreadySet && toolOwnsKey) continue
     if (form !== undefined) {
       if (value === null) form.delete(key)

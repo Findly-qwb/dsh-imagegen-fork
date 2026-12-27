@@ -64,9 +64,18 @@ import {
   normalizeQuality,
   normalizeSize,
   qualityOptionsFor,
+  qualityOptionsForTargets,
   readGenerationSettings,
   writeGenerationSettings,
 } from './generation-settings.ts'
+import { isModelScopeRun } from '../model-size.ts'
+import {
+  MODELSCOPE_LORA_MAX_COUNT,
+  modelScopeLoraSuggestions,
+  normalizeModelScopeLoraItems,
+  normalizeModelScopeLoras,
+  type ModelScopeLora,
+} from '../modelscope-loras.ts'
 import { BASE_IMAGE_RATIOS, describeModel, imageRatiosFor, promptCharLimit } from '../model-catalog.ts'
 import { CHAT_IMAGE_EVENT, type ChatImageEventDetail, type ConversationService } from './conversation-sync.ts'
 import { useConversationImageAttachment } from './use-conversation-image-attachment.tsx'
@@ -964,6 +973,22 @@ export function ImageGenPanel(props: {
   const [compareEnabled, setCompareEnabled] = useState(initialSettings.compareEnabled)
   /** Compare selections are `${channelId}\0${model}` so duplicate aliases stay distinct. */
   const [compareModels, setCompareModels] = useState<string[]>(initialSettings.compareModels)
+  /** Selected ModelScope LoRAs per upstream model id, persisted in local storage. */
+  const [modelScopeLoras, setModelScopeLoras] = useState<Record<string, ModelScopeLora[]>>(initialSettings.modelScopeLoras ?? {})
+  const [loraDraftSelect, setLoraDraftSelect] = useState('')
+  const [loraDraftCustom, setLoraDraftCustom] = useState('')
+  const [loraDraftWeight, setLoraDraftWeight] = useState('1')
+  /** Feature A/B: public model-card info and a cached sample image for LoRAs. */
+  const [loraInfoOpen, setLoraInfoOpen] = useState(false)
+  const [loraInfo, setLoraInfo] = useState<import('../modelscope-lora-info.ts').ModelScopeLoraInfo | null>(null)
+  const [loraInfoRequestedId, setLoraInfoRequestedId] = useState('')
+  const [loraInfoLoading, setLoraInfoLoading] = useState(false)
+  const [loraInfoError, setLoraInfoError] = useState('')
+  const [loraPreviewPrompt, setLoraPreviewPrompt] = useState('a lovely cat playing on the grass, detailed lighting')
+  const [loraPreview, setLoraPreview] = useState<import('../lora-preview-store.ts').LoraPreview | null>(null)
+  const [loraPreviewBusy, setLoraPreviewBusy] = useState(false)
+  const [loraPreviewError, setLoraPreviewError] = useState('')
+  const [loraPreviewOpen, setLoraPreviewOpen] = useState(false)
   const [compareDrawerOpen, setCompareDrawerOpen] = useState(false)
   const [modeImages, setModeImages] = useState<Record<GenerateMode, GeneratedImage[]>>({ text: [], edit: [] })
   const images = modeImages[generationMode]
@@ -1369,8 +1394,9 @@ export function ImageGenPanel(props: {
       channelId: modelChannelId,
       compareEnabled,
       compareModels,
+      modelScopeLoras,
     })
-  }, [size, quality, count, detail, model, modelChannelId, compareEnabled, compareModels])
+  }, [size, quality, count, detail, model, modelChannelId, compareEnabled, compareModels, modelScopeLoras])
 
   const currentGalleryFolder = galleryFolders.find(folder => folder.id === galleryFolderFilter)
   const galleryFolderCounts = useMemo(() => {
@@ -1982,6 +2008,14 @@ export function ImageGenPanel(props: {
     }
   }
 
+  /** LoRAs for one comparison target (only for ModelScope API-Inference channels). */
+  const lorasOfChoice = (choice: ModelPickerValue): ModelScopeLora[] => {
+    const apiUrl = config?.channels?.find(channel => channel.id === choice.channelId)?.apiUrl ?? ''
+    const upstream = upstreamIdForChoice(choice)
+    if (!isModelScopeRun([{ id: upstream, apiUrl }])) return []
+    return normalizeModelScopeLoras(modelScopeLoras[modelChoiceKey(choice)] ?? [])
+  }
+
   /** Run one generation. */
   const handleGenerate = async (): Promise<void> => {
     if (submitting || (tab === 'edit' && editReferences.reading)) return
@@ -2052,6 +2086,7 @@ export function ImageGenPanel(props: {
         ...baseRequest,
         model: choice.model,
         ...choice.channelId === '' ? {} : { channelId: choice.channelId },
+        ...lorasOfChoice(choice).length > 0 ? { loras: lorasOfChoice(choice) } : {},
         ...comparisonFields,
       })))
       for (const task of submitted) submittedTaskIdsRef.current.add(task.id)
@@ -2381,6 +2416,10 @@ export function ImageGenPanel(props: {
     setDetail(normalizeDetail(entry.detail))
     setModel(restored.model)
     setModelChannelId(restored.channelId)
+    const restoredLoras = normalizeModelScopeLoras(entry.loras ?? [])
+    if (restoredLoras.length > 0) {
+      setModelScopeLoras(previous => ({ ...previous, [modelChoiceKey(restored)]: restoredLoras }))
+    }
     // A comparison run carries every model it submitted: restore the whole set
     // so one click reproduces the comparison instead of a single image.
     const recordedChoices = (group.key.startsWith('thread:') ? [entry] : group.entries).map(record => resolveModelChoice(targetGroups, { channelId: record.channelId ?? '', model: record.model }, defaultChannelId))
@@ -3127,8 +3166,139 @@ export function ImageGenPanel(props: {
   const qualityTargetChoices = workspace === 'ecommerce'
     ? [resolveModelChoice(modeGroups, { channelId: modelChannelId, model }, defaultChannelId)]
     : editTargetChoices
-  const activeQualities = qualityOptionsFor(qualityTargetChoices.map(upstreamIdForChoice))
+  const activeQualities = qualityOptionsForTargets(qualityTargetChoices.map(choice => ({ id: upstreamIdForChoice(choice), apiUrl: config?.channels?.find(channel => channel.id === choice.channelId)?.apiUrl ?? '' })))
   const activeQuality = activeQualities.some(option => option === quality) ? quality : 'auto'
+  // ModelScope ignores quality/detail: show a note and hide the detail row so
+  // the visible controls match what the engine actually sends.
+  const qualityIsModelScope = isModelScopeRun(qualityTargetChoices.map(choice => ({ id: upstreamIdForChoice(choice), apiUrl: config?.channels?.find(channel => channel.id === choice.channelId)?.apiUrl ?? '' })))
+  const loraTargetChoices = workspace === 'ecommerce'
+    ? []
+    : editTargetChoices.filter(choice => isModelScopeRun([{ id: upstreamIdForChoice(choice), apiUrl: config?.channels?.find(channel => channel.id === choice.channelId)?.apiUrl ?? '' }]))
+  const loraChoiceKeys = [...new Set(loraTargetChoices.map(modelChoiceKey))]
+  const activeLoraChoiceKey = loraChoiceKeys.includes(modelChoiceKey(resolveModelChoice(modeGroups, { channelId: modelChannelId, model }, defaultChannelId)))
+    ? modelChoiceKey(resolveModelChoice(modeGroups, { channelId: modelChannelId, model }, defaultChannelId))
+    : loraChoiceKeys[0] ?? ''
+  const activeLoraChoice = loraTargetChoices.find(choice => modelChoiceKey(choice) === activeLoraChoiceKey)
+  const activeLoraUpstream = activeLoraChoice === undefined ? '' : upstreamIdForChoice(activeLoraChoice)
+  const activeLoraChannelUrl = config?.channels?.find(channel => channel.id === activeLoraChoice?.channelId)?.apiUrl ?? ''
+  const activeLoraSuggestions = modelScopeLoraSuggestions(activeLoraChannelUrl, activeLoraUpstream)
+  const activeLoras = normalizeModelScopeLoraItems(modelScopeLoras[activeLoraChoiceKey] ?? [])
+  const loraWeightSum = activeLoras.reduce((sum, item) => sum + item.weight, 0)
+  const lorasSumValid = activeLoras.length <= 1 || Math.abs(loraWeightSum - 1) <= 0.001
+  const updateLoras = (next: readonly ModelScopeLora[]): void => {
+    const clean = normalizeModelScopeLoraItems(next)
+    setModelScopeLoras(previous => {
+      if (clean.length === 0) {
+        if (previous[activeLoraChoiceKey] === undefined) return previous
+        const { [activeLoraChoiceKey]: _removed, ...rest } = previous
+        return rest
+      }
+      return { ...previous, [activeLoraChoiceKey]: clean }
+    })
+  }
+  const rebalanceLoras = (items: readonly ModelScopeLora[]): ModelScopeLora[] => {
+    // Keep selected weights proportional while restoring the sum=1.0 invariant
+    // after an edit that left the total slightly off.
+    if (items.length <= 1) return [...items]
+    const total = items.reduce((sum, item) => sum + item.weight, 0)
+    if (total <= 0) return items.map((item, index) => ({ ...item, weight: Math.round((1 / items.length) * 1000) / 1000 }))
+    return items.map(item => ({ ...item, weight: Math.round(item.weight / total * 1000) / 1000 }))
+  }
+  const addLora = (id: string, weight: number): void => {
+    const trimmed = id.trim()
+    if (trimmed === '' || activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT || activeLoras.some(item => item.id === trimmed)) return
+    const next = [...activeLoras, { id: trimmed, weight: Math.max(0.001, weight) }]
+    // Distribute the remainder proportionally when adding another LoRA so no
+    // entry silently becomes 0.
+    const adjusted = next.length > 1 ? rebalanceLoras(next) : next
+    updateLoras(adjusted)
+  }
+  const draftLoraId = (loraDraftSelect || loraDraftCustom.trim()).trim()
+  const draftLoraWeightRaw = Number(loraDraftWeight)
+  const draftHasValidWeight = Number.isFinite(draftLoraWeightRaw) && draftLoraWeightRaw > 0 && draftLoraWeightRaw <= 1
+  const draftLoraWeight = Math.round(Math.max(0.001, Math.min(1, draftLoraWeightRaw)) * 1000) / 1000
+  // A draft LoRA can be previewed directly; running a preview adopts it into
+  // the selection so the subsequent generation uses the same LoRA.
+  const previewLoras = activeLoras.length > 0
+    ? activeLoras
+    : draftLoraId !== '' && draftHasValidWeight ? [{ id: draftLoraId, weight: draftLoraWeight }] : []
+  const loraPreviewPayload = {
+    channelId: activeLoraChoice?.channelId ?? '',
+    upstream: activeLoraUpstream,
+    loras: previewLoras,
+    prompt: loraPreviewPrompt.trim(),
+  }
+  const loraPreviewKey = `${loraPreviewPayload.channelId}\u0000${loraPreviewPayload.upstream}\u0000${previewLoras.map(item => `${item.id}:${item.weight}`).join(',')}\u0000${loraPreviewPayload.prompt}`
+  const loraPreviewRequestRef = useRef(0)
+  const loraInfoRequestRef = useRef(0)
+  const skipPreviewEffectKeyRef = useRef('')
+  useEffect(() => {
+    const requestId = ++loraPreviewRequestRef.current
+    if (skipPreviewEffectKeyRef.current === loraPreviewKey) {
+      skipPreviewEffectKeyRef.current = ''
+      return
+    }
+    setLoraPreview(null)
+    setLoraPreviewError('')
+    setLoraPreviewOpen(false)
+    setLoraPreviewBusy(false)
+    if (previewLoras.length === 0 || activeLoraUpstream === '' || loraPreviewPrompt.trim() === '') return
+    void api.loraPreviewGet(loraPreviewPayload).then(preview => {
+      if (loraPreviewRequestRef.current === requestId) setLoraPreview(preview)
+    }).catch(() => {})
+  }, [loraPreviewKey])
+  const openLoraInfo = (): void => {
+    const id = loraDraftSelect || loraDraftCustom.trim()
+    if (id === '') return
+    const requestId = ++loraInfoRequestRef.current
+    setLoraInfoOpen(true)
+    setLoraInfoRequestedId(id)
+    setLoraInfo(null)
+    setLoraInfoError('')
+    setLoraInfoLoading(true)
+    void api.loraInfo(activeLoraChoice?.channelId ?? '', id)
+      .then(info => {
+        if (loraInfoRequestRef.current !== requestId) return
+        if (info === undefined) setLoraInfoError(tt('lora.infoUnavailable'))
+        else setLoraInfo(info)
+      })
+      .catch(() => {
+        if (loraInfoRequestRef.current === requestId) setLoraInfoError(tt('lora.infoUnavailable'))
+      })
+      .finally(() => {
+        if (loraInfoRequestRef.current === requestId) setLoraInfoLoading(false)
+      })
+  }
+  const runLoraPreview = (force = false): void => {
+    if (loraPreviewBusy || previewLoras.length === 0 || loraPreviewPrompt.trim() === '') return
+    const requestId = ++loraPreviewRequestRef.current
+    if (activeLoras.length === 0 && draftLoraId !== '') {
+      addLora(draftLoraId, draftLoraWeight)
+      setLoraDraftSelect('')
+      setLoraDraftCustom('')
+      setLoraDraftWeight('1')
+      skipPreviewEffectKeyRef.current = loraPreviewKey
+    }
+    setLoraPreviewBusy(true)
+    setLoraPreviewError('')
+    void api.loraPreviewRun(loraPreviewPayload, force)
+      .then(result => {
+        if (loraPreviewRequestRef.current !== requestId) return
+        setLoraPreview(result.preview)
+        setLoraPreviewOpen(true)
+      })
+      .catch(error => {
+        if (loraPreviewRequestRef.current === requestId) setLoraPreviewError(errorMessage(error))
+      })
+      .finally(() => {
+        if (loraPreviewRequestRef.current === requestId) setLoraPreviewBusy(false)
+      })
+  }
+  const useLoraPreviewPrompt = (): void => {
+    if (loraPreview === null) return
+    setPrompt(loraPreview.prompt)
+    setLoraPreviewOpen(false)
+  }
   const openCompareDrawer = (): void => {
     setCompareDrawerOpen(true)
     if (!compareEnabled) {
@@ -4268,6 +4438,7 @@ export function ImageGenPanel(props: {
                     </Pill>
                   ))}
                 </div>
+                {qualityIsModelScope ? <span className={css.paramHint} data-modelscope-hint="">{tt('quality.modelscopeHint')}</span> : null}
               </div>
               <div className={css.paramGroup}>
                 <span className={css.paramLabel}>{tt('params.count')}</span>
@@ -4284,6 +4455,7 @@ export function ImageGenPanel(props: {
                   ))}
                 </div>
               </div>
+              {qualityIsModelScope ? null : (
               <div className={css.paramGroup}>
                 <span className={css.paramLabel}>{tt('params.detail')}</span>
                 <div className={css.optionRow}>
@@ -4300,6 +4472,156 @@ export function ImageGenPanel(props: {
                 </div>
                 <span className={css.paramHint}>{tt('detail.hint')}</span>
               </div>
+              )}
+              {loraChoiceKeys.length > 0 ? (
+                <div className={css.paramGroup} data-modelscope-loras="">
+                  <span className={css.paramLabel}>{tt('params.loras')}</span>
+                  {activeLoras.length > 0 ? (
+                    <div className={css.loraList}>
+                      {activeLoras.map(item => (
+                        <span key={item.id} className={css.loraChip}>
+                          <span className={css.loraChipId} title={item.id}>{item.id}</span>
+                          <input
+                            type="number"
+                            className={css.loraChipWeight}
+                            min={0.001}
+                            max={1}
+                            step={0.1}
+                            aria-label={tt('lora.weight', { id: item.id })}
+                            value={item.weight}
+                            onChange={event => {
+                              const numeric = Number(event.target.value)
+                              if (!Number.isFinite(numeric) || numeric <= 0) return
+                              const weight = Math.min(1, Math.max(0.001, Math.round(numeric * 100) / 100))
+                              const next = activeLoras.map(entry => entry.id === item.id ? { ...entry, weight } : entry)
+                              // Keep the documented sum=1.0 invariant so the
+                              // submitted LoRA set is never silently dropped.
+                              updateLoras(rebalanceLoras(next))
+                            }}
+                          />
+                          <button type="button" className={css.loraChipRemove} title={tt('lora.remove')} aria-label={tt('lora.removeNamed', { id: item.id })}
+                            onClick={() => updateLoras(rebalanceLoras(activeLoras.filter(entry => entry.id !== item.id)))}>×</button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className={css.loraAddRow}>
+                    <Select
+                      className={css.loraSelect}
+                      value={loraDraftSelect}
+                      aria-label={tt('lora.select')}
+                      disabled={activeLoraSuggestions.length === 0}
+                      onChange={value => { setLoraDraftSelect(value); if (value !== '') setLoraDraftCustom('') }}
+                    >
+                      <option value="">{activeLoraSuggestions.length === 0 ? tt('lora.noSuggestions') : tt('lora.selectPlaceholder')}</option>
+                      {activeLoraSuggestions.map(suggestion => (
+                        <option key={suggestion.id} value={suggestion.id}>{suggestion.label} · {suggestion.id}</option>
+                      ))}
+                    </Select>
+                    <input
+                      className={css.loraCustomInput}
+                      value={loraDraftCustom}
+                      placeholder={tt('lora.customPlaceholder')}
+                      aria-label={tt('lora.customId')}
+                      onChange={event => { setLoraDraftCustom(event.target.value); if (event.target.value !== '') setLoraDraftSelect('') }}
+                    />
+                    <input
+                      type="number"
+                      className={css.loraWeightInput}
+                      min={0.001}
+                      max={1}
+                      step={0.1}
+                      value={loraDraftWeight}
+                      aria-label={tt('lora.weightLabel')}
+                      onChange={event => setLoraDraftWeight(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className={css.loraAddButton}
+                      title={tt('lora.infoTitle')}
+                      aria-label={tt('lora.infoTitle')}
+                      disabled={loraDraftSelect === '' && loraDraftCustom.trim() === ''}
+                      onClick={openLoraInfo}
+                    >ⓘ</button>
+                    <button
+                      type="button"
+                      className={css.loraAddButton}
+                      title={tt('lora.add')}
+                      disabled={activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT || (loraDraftSelect === '' && loraDraftCustom.trim() === '') || activeLoras.some(item => item.id === (loraDraftSelect || loraDraftCustom.trim()))}
+                      onClick={() => {
+                        const weight = Number(loraDraftWeight)
+                        if (!Number.isFinite(weight) || weight <= 0 || weight > 1) return
+                        addLora(loraDraftSelect || loraDraftCustom, weight)
+                        setLoraDraftSelect('')
+                        setLoraDraftCustom('')
+                        setLoraDraftWeight('1')
+                      }}
+                    >{tt('lora.add')}</button>
+                  </div>
+                  {loraInfoOpen ? (
+                    <div className={css.loraInfoCard} role="note">
+                      <div className={css.loraInfoHead}>
+                        <strong>{loraInfo?.title || loraInfoRequestedId}</strong>
+                        <button type="button" className={css.loraChipRemove} aria-label={tt('lora.infoClose')} onClick={() => setLoraInfoOpen(false)}>×</button>
+                      </div>
+                      {loraInfoLoading ? <span className={css.paramHint}>{tt('lora.infoLoading')}</span> : null}
+                      {loraInfoError !== '' ? <span className={css.paramHint} role="alert">{loraInfoError}</span> : null}
+                      {loraInfo !== null ? <>
+                        <span className={css.loraInfoMeta}>{loraInfo.id} · ★ {loraInfo.stars} · ↓ {loraInfo.downloads}</span>
+                        {loraInfo.description !== '' ? <p className={css.loraInfoDesc}>{loraInfo.description}</p> : null}
+                        {loraInfo.triggers.length > 0 ? <p className={css.loraInfoDesc}>{tt('lora.triggers')}：{loraInfo.triggers.join(' / ')}</p> : null}
+                        <a className={css.loraInfoLink} href={loraInfo.url} target="_blank" rel="noreferrer">{tt('lora.openModelPage')}</a>
+                        <button
+                          type="button"
+                          className={css.loraAddButton}
+                          disabled={activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT || activeLoras.some(item => item.id === loraInfoRequestedId)}
+                          onClick={() => {
+                            addLora(loraInfoRequestedId, 1)
+                            setLoraInfoOpen(false)
+                            setLoraDraftSelect('')
+                            setLoraDraftCustom('')
+                            setLoraDraftWeight('1')
+                          }}
+                        >{activeLoras.some(item => item.id === loraInfoRequestedId) ? tt('lora.alreadyAdded') : tt('lora.addToSelection')}</button>
+                      </> : null}
+                    </div>
+                  ) : null}
+                  <div className={css.loraPreviewRow}>
+                    <input
+                      className={css.loraCustomInput}
+                      value={loraPreviewPrompt}
+                      placeholder={tt('lora.previewPromptPlaceholder')}
+                      aria-label={tt('lora.previewPrompt')}
+                      onChange={event => setLoraPreviewPrompt(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className={css.loraAddButton}
+                      disabled={loraPreviewBusy || previewLoras.length === 0 || loraPreviewPrompt.trim() === '' || !lorasSumValid}
+                      onClick={() => runLoraPreview(false)}
+                    >{loraPreviewBusy ? tt('lora.previewRunning') : tt('lora.previewRun')}</button>
+                  </div>
+                  {loraPreviewError !== '' ? <span className={css.paramHint} role="alert">{loraPreviewError}</span> : null}
+                  {loraPreview !== null ? (
+                    <div className={css.loraPreviewCard}>
+                      <img src={loraPreview.dataUrl} alt={tt('lora.previewAlt')} hidden={!loraPreviewOpen} />
+                      <div className={css.loraPreviewActions}>
+                        <button type="button" className={css.loraAddButton} onClick={() => setLoraPreviewOpen(open => !open)}>
+                          {loraPreviewOpen ? tt('lora.previewHide') : tt('lora.previewShow')}
+                        </button>
+                        <button type="button" className={css.loraAddButton} disabled={loraPreviewBusy || !lorasSumValid} onClick={() => runLoraPreview(true)}>{tt('lora.previewRerun')}</button>
+                        <button type="button" className={css.loraAddButton} onClick={useLoraPreviewPrompt}>{tt('lora.previewUsePrompt')}</button>
+                      </div>
+                    </div>
+                  ) : null}
+                  <span className={css.paramHint} role={!lorasSumValid ? 'alert' : undefined}>
+                    {tt(!lorasSumValid ? 'lora.sumInvalid' : 'lora.hint', {
+                      count: MODELSCOPE_LORA_MAX_COUNT,
+                      sum: Math.round(loraWeightSum * 100) / 100,
+                    })}
+                  </span>
+                </div>
+              ) : null}
             </section>
             </>) : null}
           </div>
