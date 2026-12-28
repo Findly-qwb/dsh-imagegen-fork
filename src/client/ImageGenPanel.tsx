@@ -72,10 +72,12 @@ import { isModelScopeRun } from '../model-size.ts'
 import {
   MODELSCOPE_LORA_MAX_COUNT,
   modelScopeLoraSuggestions,
+  modelScopeLoraBaseOf,
   normalizeModelScopeLoraItems,
   normalizeModelScopeLoras,
   type ModelScopeLora,
 } from '../modelscope-loras.ts'
+import { type ModelScopeCatalogLora } from '../modelscope-lora-catalog.ts'
 import { BASE_IMAGE_RATIOS, describeModel, imageRatiosFor, promptCharLimit } from '../model-catalog.ts'
 import { CHAT_IMAGE_EVENT, type ChatImageEventDetail, type ConversationService } from './conversation-sync.ts'
 import { useConversationImageAttachment } from './use-conversation-image-attachment.tsx'
@@ -978,6 +980,10 @@ export function ImageGenPanel(props: {
   const [loraDraftSelect, setLoraDraftSelect] = useState('')
   const [loraDraftCustom, setLoraDraftCustom] = useState('')
   const [loraDraftWeight, setLoraDraftWeight] = useState('1')
+  /** Dynamically discovered LoRA catalog for the current active upstream model. */
+  const [activeLoraCatalog, setActiveLoraCatalog] = useState<readonly ModelScopeCatalogLora[]>([])
+  /** Name-search text against the dynamic directory (empty = top list). */
+  const [loraCatalogQuery, setLoraCatalogQuery] = useState('')
   /** Feature A/B: public model-card info and a cached sample image for LoRAs. */
   const [loraInfoOpen, setLoraInfoOpen] = useState(false)
   const [loraInfo, setLoraInfo] = useState<import('../modelscope-lora-info.ts').ModelScopeLoraInfo | null>(null)
@@ -3185,6 +3191,32 @@ export function ImageGenPanel(props: {
   const activeLoraUpstream = activeLoraChoice === undefined ? '' : upstreamIdForChoice(activeLoraChoice)
   const activeLoraChannelUrl = config?.channels?.find(channel => channel.id === activeLoraChoice?.channelId)?.apiUrl ?? ''
   const activeLoraSuggestions = modelScopeLoraSuggestions(activeLoraChannelUrl, activeLoraUpstream)
+  // Prefer the freshly fetched dynamic directory; fall back to the curated
+  // list only while the first load is still in flight. A non-empty search
+  // never falls back, so "no matches" is shown as empty instead of stale rows.
+  const loraDraftOptions = activeLoraCatalog.length > 0
+    ? activeLoraCatalog
+    : loraCatalogQuery.trim() !== '' ? [] : activeLoraSuggestions
+  useEffect(() => {
+    if (activeLoraChannelUrl === '' || activeLoraUpstream === '') {
+      setActiveLoraCatalog([])
+      return
+    }
+    const base = modelScopeLoraBaseOf(activeLoraUpstream)
+    if (base === undefined) {
+      setActiveLoraCatalog([])
+      return
+    }
+    let cancelled = false
+    // Debounce the name search so each keystroke does not hit the host route.
+    const query = loraCatalogQuery.trim()
+    const timer = window.setTimeout(() => {
+      void api.loraCatalog(activeLoraChoice?.channelId ?? '', activeLoraUpstream, query)
+        .then(items => { if (!cancelled) setActiveLoraCatalog(items) })
+        .catch(() => { if (!cancelled) setActiveLoraCatalog([]) })
+    }, query === '' ? 0 : 300)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [activeLoraChoice?.channelId, activeLoraChannelUrl, activeLoraUpstream, loraCatalogQuery])
   const activeLoras = normalizeModelScopeLoraItems(modelScopeLoras[activeLoraChoiceKey] ?? [])
   const loraWeightSum = activeLoras.reduce((sum, item) => sum + item.weight, 0)
   const lorasSumValid = activeLoras.length <= 1 || Math.abs(loraWeightSum - 1) <= 0.001
@@ -4509,15 +4541,22 @@ export function ImageGenPanel(props: {
                     </div>
                   ) : null}
                   <div className={css.loraAddRow}>
+                    <input
+                      className={css.loraCustomInput}
+                      value={loraCatalogQuery}
+                      placeholder={tt('lora.searchPlaceholder')}
+                      aria-label={tt('lora.searchLabel')}
+                      onChange={event => setLoraCatalogQuery(event.target.value)}
+                    />
                     <Select
                       className={css.loraSelect}
                       value={loraDraftSelect}
                       aria-label={tt('lora.select')}
-                      disabled={activeLoraSuggestions.length === 0}
+                      disabled={loraDraftOptions.length === 0}
                       onChange={value => { setLoraDraftSelect(value); if (value !== '') setLoraDraftCustom('') }}
                     >
-                      <option value="">{activeLoraSuggestions.length === 0 ? tt('lora.noSuggestions') : tt('lora.selectPlaceholder')}</option>
-                      {activeLoraSuggestions.map(suggestion => (
+                      <option value="">{loraDraftOptions.length === 0 ? tt('lora.noSuggestions') : tt('lora.selectPlaceholder')}</option>
+                      {loraDraftOptions.map(suggestion => (
                         <option key={suggestion.id} value={suggestion.id}>{suggestion.label} · {suggestion.id}</option>
                       ))}
                     </Select>

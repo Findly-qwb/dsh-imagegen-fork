@@ -20,8 +20,9 @@ import { imageDimensions } from './image-dimensions.ts'
 import { ImageShareError, MAX_SHARE_IMAGE_BYTES, SHARE_PROBE_IMAGE, uploadSharedImage } from './image-share.ts'
 import { SHARE_API, LORA_PREVIEW_API, isModelScopeInference } from './protocol.ts'
 import { fetchModelScopeLoraInfo } from './modelscope-lora-info.ts'
+import { fetchModelScopeCatalog, searchModelScopeCatalog } from './modelscope-lora-catalog.ts'
+import { modelScopeLoraBaseOf, normalizeModelScopeLoras } from './modelscope-loras.ts'
 import { loraPreviewKey, previewDataUrl, readLoraPreview, saveLoraPreview, type LoraPreview } from './lora-preview-store.ts'
-import { normalizeModelScopeLoras } from './modelscope-loras.ts'
 import { isLoopbackRequest, remoteSettingsMutationAllowed, requestAccessRejection, type RemoteAccess, type RemoteAccessConnection } from './remote-access.ts'
 import type { UpstreamConfig } from './engine.ts'
 import { PromptConfigError, enhancePrompt, listImageModels, listPromptModels, polishPrompt, type PromptEndpoint, type PromptEndpointOverride } from './prompt-enhancer.ts'
@@ -2447,6 +2448,33 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
       },
     },
     // --------------------------------- ModelScope LoRA info & preview sample
+    {
+      kind: 'exact',
+      path: LORA_PREVIEW_API.catalog,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const channelId = typeof body?.channelId === 'string' ? body.channelId : ''
+        const upstream = typeof body?.upstream === 'string' ? body.upstream.trim().slice(0, 300) : ''
+        const query = typeof body?.query === 'string' ? body.query.trim().slice(0, 60) : ''
+        const view = channelViewOf()
+        const channel = view.channels.find(candidate => candidate.id === channelId)
+        const apiUrl = channel?.apiUrl ?? ''
+        const base = modelScopeLoraBaseOf(upstream)
+        if (base === undefined || apiUrl === '') {
+          writeJson(res, 200, { ok: true, items: [] })
+          return
+        }
+        try {
+          const items = query === ''
+            ? await fetchModelScopeCatalog(apiUrl, base)
+            : await searchModelScopeCatalog(apiUrl, base, query)
+          writeJson(res, 200, { ok: true, items })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'lora-catalog-failed', message: messageOf(error) })
+        }
+      },
+    },
     {
       kind: 'exact',
       path: LORA_PREVIEW_API.info,

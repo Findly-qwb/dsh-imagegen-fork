@@ -59,6 +59,13 @@ export class ImageGenApi {
     await readEnvelope<{ ok: true }>(await fetch(SHARE_API.test, { method: 'POST' }))
   }
 
+  /** Dynamic ModelScope LoRA catalog for the channel's base model. */
+  async loraCatalog(channelId: string, upstream: string, query = ''): Promise<import('../modelscope-lora-catalog.ts').ModelScopeCatalogLora[]> {
+    const response = await fetch(LORA_PREVIEW_API.catalog, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ channelId, upstream, query }) })
+    const body = await readEnvelope<{ ok: true; items: import('../modelscope-lora-catalog.ts').ModelScopeCatalogLora[] }>(response)
+    return body.items
+  }
+
   /** Public ModelScope model-card details for one LoRA (no API key sent). */
   async loraInfo(channelId: string, id: string): Promise<import('../modelscope-lora-info.ts').ModelScopeLoraInfo | undefined> {
     const response = await fetch(LORA_PREVIEW_API.info, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ channelId, id }) })

@@ -8,7 +8,7 @@
 export const IMAGEGEN_SETTINGS_NAMESPACE = 'dsh-imagegen'
 
 /** Published package version shared by the host updater and the client UI. */
-export const PLUGIN_VERSION = '1.27.3'
+export const PLUGIN_VERSION = '1.27.4'
 
 /** Same-origin route family, with profile-controlled host-authenticated remote access. */
 export const SETTINGS_API = {
@@ -752,6 +752,7 @@ export const LORA_PREVIEW_API = {
   info: '/api/dsh-imagegen/lora/info',
   get: '/api/dsh-imagegen/lora/preview/get',
   run: '/api/dsh-imagegen/lora/preview/run',
+  catalog: '/api/dsh-imagegen/lora/catalog',
 } as const
 
 export const REVERSE_PROMPT_API = {
