@@ -5400,9 +5400,16 @@ await check('E1 client apply mounts the sidebar entry and studio (jsdom)', async
     assert.ok(jsdomDocument.documentElement.hasAttribute('data-dsh-imagegen-active'), 'the launcher opens the studio')
     const exitButton = jsdomDocument.querySelector('[data-imagegen-exit]')
     assert.ok(exitButton !== null, 'the studio header carries a return-to-conversation control')
+    // The template drawer portals to document.body, so leaving the studio must
+    // close it explicitly instead of leaving it over the native conversation.
+    const exitTemplateTrigger = jsdomDocument.querySelector('[data-template-library-trigger]')
+    assert.ok(exitTemplateTrigger !== null, 'the studio exposes a template-library trigger')
+    exitTemplateTrigger.click()
+    await waitForSelector(jsdomDocument, '[data-template-drawer]')
     exitButton.click()
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(jsdomDocument.documentElement.hasAttribute('data-dsh-imagegen-active'), false, 'the header control returns to the conversation')
+    assert.equal(jsdomDocument.querySelector('[data-template-drawer]'), null, 'leaving the studio closes the template drawer')
 
     await toggleStudio()
     const sidebarColumn = jsdomDocument.querySelector('[data-pane="sidebar"]')
@@ -5668,7 +5675,7 @@ await check('E1 client apply mounts the sidebar entry and studio (jsdom)', async
     scope.value = 'all'
     scope.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
     await new Promise(resolve => setTimeout(resolve, 80))
-    assert.equal(drawer.querySelectorAll('[role="tablist"]')[0].children.length, 5, 'all five template libraries retained')
+    assert.equal(drawer.querySelectorAll('[role="tablist"]')[0].children.length, 6, 'all six template libraries retained')
     assert.equal(drawer.querySelectorAll('[role="tablist"]')[0].querySelector('[aria-selected="true"]'), null, 'cross-library scope does not mislabel active source')
     const fullscreen = drawer.querySelector('[aria-label="铺满工作区"]')
     fullscreen.click()

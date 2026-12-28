@@ -1221,6 +1221,9 @@ export function ImageGenPanel(props: {
   const [libraryOpen, setLibraryOpen] = useState(false)
   const generationRef = useRef<HTMLDivElement>(null)
   useEffect(() => { setLibraryOpen(false); setPromptEditorOpen(false) }, [workspace, tab])
+  // The template drawer portals to document.body, so hiding the studio does
+  // not unmount it: leaving the studio must close the drawer explicitly.
+  useEffect(() => { if (!active) setLibraryOpen(false) }, [active])
   const [tasks, setTasks] = useState<GenerationTask[]>([])
   const tasksRef = useRef<GenerationTask[]>([])
   const initialDataRequestedRef = useRef(false)
@@ -4719,6 +4722,7 @@ export function ImageGenPanel(props: {
           {workspace === 'canvas' ? (
             <CanvasWorkspace
               api={api}
+              active={active}
               modelGroups={modelGroups}
               defaultChannelId={defaultChannelId}
               connected={connected}

@@ -99,6 +99,8 @@ interface CanvasWorkspaceProps {
   importRequest?: { source: 'history' | 'gallery'; entryId: string; imageIndex: number }
   onImportRequestHandled?: () => void
   onOpenSettings?: (kind?: 'generation' | 'enhancement') => void
+  /** Whether the studio is visible; closing it closes the template drawer. */
+  active?: boolean
 }
 
 type Point = { x: number; y: number }
@@ -1163,7 +1165,7 @@ function ComposerSelect(props: {
 }
 
 export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element {
-  const { api, modelGroups, defaultChannelId, connected, connectedChannelIds, referenceLimitFor, promptReady = connected, history, gallery, tasks, importRequest, onImportRequestHandled, onOpenSettings } = props
+  const { api, modelGroups, defaultChannelId, connected, connectedChannelIds, referenceLimitFor, promptReady = connected, history, gallery, tasks, importRequest, onImportRequestHandled, onOpenSettings, active = true } = props
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [document, setDocument] = useState<CanvasDocument | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -1204,6 +1206,8 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     else { setBackgroundMenu(screen); setImageMenu(null) }
   }, [])
   const [libraryOpen, setLibraryOpen] = useState(false)
+  // The drawer portals to document.body: closing the studio must close it too.
+  useEffect(() => { if (!active) setLibraryOpen(false) }, [active])
   const [pickerTab, setPickerTab] = useState<'upload' | 'history' | 'gallery' | 'generate'>('upload')
   /** Canvas file nodes: the hidden file input plus the skill catalog overlay. */
   const fileUploadRef = useRef<HTMLInputElement>(null)
