@@ -978,8 +978,13 @@ export function ImageGenPanel(props: {
   const [modelScopeLoras, setModelScopeLoras] = useState<Record<string, ModelScopeLora[]>>(initialSettings.modelScopeLoras ?? {})
   /** Weight applied to LoRAs added from the gallery. */
   const [loraDraftWeight, setLoraDraftWeight] = useState('1')
-  /** Dynamically discovered LoRA catalog for the current active upstream model. */
-  const [activeLoraCatalog, setActiveLoraCatalog] = useState<readonly ModelScopeCatalogLora[]>([])
+  /** Dynamically discovered LoRA catalog for the current active upstream model,
+   *  together with the target key it was fetched for. Rendering only trusts it
+   *  while the key still matches the current target, so a channel/model switch
+   *  never flashes the previous model's LoRAs before the effect refetches. */
+  const [activeLoraCatalog, setActiveLoraCatalog] = useState<{ key: string; items: readonly ModelScopeCatalogLora[] }>({ key: '', items: [] })
+  /** True while the catalog request for the current target key is in flight. */
+  const [loraCatalogLoading, setLoraCatalogLoading] = useState(false)
   /** Name-search text against the dynamic directory (empty = top list). */
   const [loraCatalogQuery, setLoraCatalogQuery] = useState('')
   /** Official-style gallery dialog for browsing LoRA sample images. */
@@ -3181,26 +3186,39 @@ export function ImageGenPanel(props: {
   const activeLoraChannelUrl = config?.channels?.find(channel => channel.id === activeLoraChoice?.channelId)?.apiUrl ?? ''
   // The dynamic directory queries only the active channel's own ModelScope
   // site (.ai or .cn) and base model; the gallery reads that same catalog.
+  // Target key = channel + site + upstream model + search text. While the
+  // fetched catalog belongs to a different key it is treated as empty, so a
+  // switch never shows the previous channel/model's LoRAs.
+  const loraCatalogTargetKey = `${activeLoraChoice?.channelId ?? ''}\u0000${activeLoraChannelUrl}\u0000${activeLoraUpstream}\u0000${loraCatalogQuery.trim()}`
+  const loraCatalogReady = activeLoraCatalog.key === loraCatalogTargetKey
+  const loraCatalog = loraCatalogReady ? activeLoraCatalog.items : []
+  /** Loading for the current target: either an explicit request is in flight
+   *  or the cached catalog belongs to a previous target and is about to be
+   *  refetched by the effect (covers the render before the effect runs). */
+  const loraCatalogBusy = loraCatalogLoading || !loraCatalogReady
   useEffect(() => {
-    if (activeLoraChannelUrl === '' || activeLoraUpstream === '') {
-      setActiveLoraCatalog([])
+    if (loraCatalogTargetKey === '\u0000\u0000\u0000' || activeLoraChannelUrl === '' || activeLoraUpstream === '') {
+      setActiveLoraCatalog({ key: '', items: [] })
+      setLoraCatalogLoading(false)
       return
     }
     const base = modelScopeLoraBaseOf(activeLoraUpstream)
     if (base === undefined) {
-      setActiveLoraCatalog([])
+      setActiveLoraCatalog({ key: loraCatalogTargetKey, items: [] })
+      setLoraCatalogLoading(false)
       return
     }
     let cancelled = false
+    setLoraCatalogLoading(true)
     // Debounce the name search so each keystroke does not hit the host route.
     const query = loraCatalogQuery.trim()
     const timer = window.setTimeout(() => {
       void api.loraCatalog(activeLoraChoice?.channelId ?? '', activeLoraUpstream, query)
-        .then(items => { if (!cancelled) setActiveLoraCatalog(items) })
-        .catch(() => { if (!cancelled) setActiveLoraCatalog([]) })
+        .then(items => { if (!cancelled) { setActiveLoraCatalog({ key: loraCatalogTargetKey, items }); setLoraCatalogLoading(false) } })
+        .catch(() => { if (!cancelled) { setActiveLoraCatalog({ key: loraCatalogTargetKey, items: [] }); setLoraCatalogLoading(false) } })
     }, query === '' ? 0 : 300)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [activeLoraChoice?.channelId, activeLoraChannelUrl, activeLoraUpstream, loraCatalogQuery])
+  }, [loraCatalogTargetKey, activeLoraChannelUrl, activeLoraUpstream, loraCatalogQuery])
   const activeLoras = normalizeModelScopeLoraItems(modelScopeLoras[activeLoraChoiceKey] ?? [])
   const loraWeightSum = activeLoras.reduce((sum, item) => sum + item.weight, 0)
   const lorasSumValid = activeLoras.length <= 1 || Math.abs(loraWeightSum - 1) <= 0.001
@@ -4445,7 +4463,7 @@ export function ImageGenPanel(props: {
                       data-lora-gallery-open=""
                       title={tt('lora.galleryTitle')}
                       onClick={() => setLoraGalleryOpen(true)}
-                    >{tt('lora.galleryOpen')} ({activeLoraCatalog.length})</button>
+                    >{tt('lora.galleryOpen')} ({loraCatalogBusy ? '…' : loraCatalog.length})</button>
                     <input
                       type="number"
                       className={css.loraWeightInput}
@@ -5248,7 +5266,7 @@ export function ImageGenPanel(props: {
             <header className={css.loraGalleryHeader}>
               <div>
                 <strong>{tt('lora.galleryTitle')}</strong>
-                <span className={css.loraGallerySub}>{activeLoraUpstream} · {activeLoraChannelUrl.includes('.cn') ? 'ModelScope .cn' : 'ModelScope .ai'} · {activeLoraCatalog.length}</span>
+                <span className={css.loraGallerySub}>{activeLoraUpstream} · {activeLoraChannelUrl.includes('.cn') ? 'ModelScope .cn' : 'ModelScope .ai'} · {loraCatalogBusy ? tt('lora.galleryLoading') : loraCatalog.length}</span>
               </div>
               <button type="button" className={css.loraGalleryClose} aria-label={tt('lora.galleryClose')} onClick={() => setLoraGalleryOpen(false)}>×</button>
             </header>
@@ -5262,8 +5280,13 @@ export function ImageGenPanel(props: {
               />
               <span className={css.paramHint}>{tt('lora.galleryHint')}</span>
             </div>
-            <div className={css.loraGalleryGrid}>
-              {activeLoraCatalog.length === 0 ? <p className={css.loraGalleryEmpty}>{tt('lora.galleryEmpty')}</p> : activeLoraCatalog.map(item => {
+            <div className={css.loraGalleryGrid} aria-busy={loraCatalogBusy}>
+              {loraCatalogBusy ? (
+                <div className={css.loraGalleryLoading} role="status" aria-live="polite">
+                  <span className={css.loraGallerySpinner} aria-hidden="true" />
+                  <span>{tt('lora.galleryLoading')}</span>
+                </div>
+              ) : loraCatalog.length === 0 ? <p className={css.loraGalleryEmpty}>{tt('lora.galleryEmpty')}</p> : loraCatalog.map(item => {
                 const selected = activeLoras.some(entry => entry.id === item.id)
                 return (
                   <div
@@ -5290,10 +5313,15 @@ export function ImageGenPanel(props: {
                   >
                     <div
                       className={css.loraGalleryThumb}
-                      role="img"
-                      aria-label={item.label}
-                      style={{ height: '170px', width: '100%', minHeight: '170px', maxHeight: '170px', backgroundImage: `url("${modelScopeCoverProxyUrl(item.coverUrl)}")`, backgroundSize: 'cover', backgroundPosition: 'center', backgroundColor: '#1f2329' }}
+                      style={{ height: '170px', width: '100%', minHeight: '170px', maxHeight: '170px', backgroundColor: '#1f2329' }}
                     >
+                      <img
+                        src={modelScopeCoverProxyUrl(item.coverUrl)}
+                        alt={item.label}
+                        loading="lazy"
+                        decoding="async"
+                        style={{ height: '170px', width: '100%', objectFit: 'cover', display: 'block' }}
+                      />
                       <span className={css.loraGalleryBadge}>LoRA</span>
                       {selected ? <span className={css.loraGallerySelected}>✓</span> : null}
                       <div className={css.loraGalleryCaption}>

@@ -2484,13 +2484,19 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           return
         }
         try {
-          const cached = await readCachedCover(url)
+          // Gallery cards are ~180px wide; ModelScope's OSS-backed CDN accepts
+          // `x-oss-process=image/resize,w_360`, cutting originals (1–4 MB) to
+          // ~230–310 KB. Cache is keyed by the exact upstream URL requested.
+          const variant = target.searchParams.get('w') ?? ''
+          const resized = parsed.toString() + (variant === '' ? '?x-oss-process=image/resize,w_360' : `?x-oss-process=image/resize,w_${encodeURIComponent(variant)}`)
+          const cacheKey = resized
+          const cached = await readCachedCover(cacheKey)
           if (cached !== undefined) {
             res.writeHead(200, { 'content-type': cached.mime, 'content-length': cached.bytes.length, 'cache-control': 'private, max-age=604800, immutable' })
             res.end(cached.bytes)
             return
           }
-          const upstream = await fetch(parsed, { signal: AbortSignal.timeout(20_000) })
+          const upstream = await fetch(resized, { signal: AbortSignal.timeout(20_000) })
           if (!upstream.ok) {
             writeJson(res, 502, { error: `upstream HTTP ${upstream.status}` })
             return
@@ -2508,7 +2514,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
             writeJson(res, 502, { error: 'unsupported cover image' })
             return
           }
-          await saveCachedCover(url, safeMime, bytes)
+          await saveCachedCover(cacheKey, safeMime, bytes)
           res.writeHead(200, { 'content-type': safeMime, 'content-length': bytes.length, 'cache-control': 'private, max-age=604800, immutable' })
           res.end(bytes)
         } catch {

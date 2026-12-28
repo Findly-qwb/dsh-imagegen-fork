@@ -3574,6 +3574,31 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
   font-size: 12px;
 }
 
+.loraGalleryLoading {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.loraGallerySpinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 2px solid var(--dsw-alias-border-l2);
+  border-top-color: var(--dsw-alias-brand-primary);
+  border-radius: 50%;
+  animation: loraGallerySpin 0.8s linear infinite;
+}
+
+@keyframes loraGallerySpin {
+  to { transform: rotate(360deg); }
+}
+
 .loraGalleryCard {
   display: flex;
   flex-direction: column;
