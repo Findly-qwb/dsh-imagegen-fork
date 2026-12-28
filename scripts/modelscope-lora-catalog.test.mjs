@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import test, { beforeEach } from 'node:test'
-import { clearModelScopeCatalogCache, fetchModelScopeCatalog, searchModelScopeCatalog } from '../src/modelscope-lora-catalog.ts'
+import { clearModelScopeCatalogCache, fetchModelScopeCatalog, modelScopeCoverProxyUrl, searchModelScopeCatalog } from '../src/modelscope-lora-catalog.ts'
 
 const MODELSCOPE_AI = 'https://api-inference.modelscope.ai'
 const MODELSCOPE_CN = 'https://api-inference.modelscope.cn'
 const OPENAI = 'https://api.openai.com/v1'
 
-function makeRawItem(id, label, stars, downloads) {
+function makeRawItem(id, label, stars, downloads, cover = 'DEFAULT', triggerWords = ['trigger']) {
+  const coverUrl = cover === 'DEFAULT' ? `https://resources.modelscope.cn/cover-images/${encodeURIComponent(id)}.png` : cover
   return {
     MuseInfo: {
       model: {
@@ -16,8 +17,10 @@ function makeRawItem(id, label, stars, downloads) {
         downloadedCount: downloads,
         stableDiffusionSubVersion: 'QWEN_IMAGE_2_1',
       },
+      versions: [{ coverImages: coverUrl === undefined ? [] : [{ url: coverUrl, csiStatus: 'NORMAL' }] }],
     },
     AigcAttributes: JSON.stringify({ SubVisionFoundation: 'QWEN_IMAGE_2_1' }),
+    TriggerWords: triggerWords,
   }
 }
 
@@ -146,6 +149,58 @@ test('searchModelScopeCatalog sends the platform Name filter for one page', asyn
     assert.equal(callLog[0].name, '3D')
     assert.equal(result.length, 30)
     assert.deepEqual(await searchModelScopeCatalog(MODELSCOPE_AI, 'qwen21', '   '), [])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('gallery rows expose coverUrl and triggerWords and exclude coverless or moderated rows', async () => {
+  const catalog = {
+    pages: {
+      1: [
+        makeRawItem('owner/good', 'Good', 10, 100, 'https://resources.modelscope.ai/cover-images/good.png', ['cat', 'orange']),
+        makeRawItem('owner/nocover', 'No cover', 9, 90, null),
+        makeRawItem('owner/auditing', 'Auditing', 8, 80, 'https://resources.modelscope.ai/cover-images/auditing.png', []),
+        makeRawItem('owner/video', 'Video', 7, 70, 'https://resources.modelscope.ai/cover-images/demo.mp4', []),
+      ],
+    },
+    totalCount: 4,
+  }
+  catalog.pages[1][2].MuseInfo.versions[0].coverImages[0].csiStatus = 'AUDITING'
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = createFetchMock(catalog, [])
+  try {
+    const items = await fetchModelScopeCatalog(MODELSCOPE_AI, 'qwen21')
+    assert.equal(items.length, 1)
+    assert.equal(items[0].id, 'owner/good')
+    assert.equal(items[0].coverUrl, 'https://resources.modelscope.ai/cover-images/good.png')
+    assert.deepEqual(items[0].triggerWords, ['cat', 'orange'])
+    assert.equal(modelScopeCoverProxyUrl(items[0].coverUrl), `/api/dsh-imagegen/lora/cover?url=${encodeURIComponent(items[0].coverUrl)}`)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('MOSS-Image models resolve to the MOSS_IMAGE_SFT directory on both sites', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) })
+    return Response.json({ Data: { Model: { Models: [makeRawItem('owner/moss-lora', 'MOSS LoRA', 1, 10, 'https://resources.modelscope.ai/cover-images/moss.png', [])], TotalCount: 1 } } })
+  }
+  try {
+    clearModelScopeCatalogCache()
+    const ai = await fetchModelScopeCatalog('https://api-inference.modelscope.ai', 'moss')
+    assert.equal(ai.length, 1)
+    assert.equal(calls[0].url, 'https://www.modelscope.ai/api/v1/dolphin/models')
+    assert.equal(calls[0].body.Criterion[0].values[0], 'MOSS_IMAGE_SFT')
+    clearModelScopeCatalogCache()
+    const cn = await fetchModelScopeCatalog('https://api-inference.modelscope.cn/', 'moss')
+    assert.equal(cn.length, 1)
+    // Each catalog call fetches DEFAULT_PAGES pages, so the cn call starts at calls[2].
+    const cnCalls = calls.filter(call => call.url.includes('www.modelscope.cn'))
+    assert.equal(cnCalls.length, 2)
+    assert.ok(cnCalls.every(call => call.body.Criterion[0].values[0] === 'MOSS_IMAGE_SFT'))
   } finally {
     globalThis.fetch = originalFetch
   }

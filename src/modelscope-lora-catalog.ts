@@ -27,6 +27,9 @@
 
 import { modelScopeSiteOf, modelScopeLoraBaseOf } from './modelscope-loras.ts'
 
+/** Directory variant families returned by each base checkpoint. */
+export type ModelScopeCatalogBase = 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3' | 'moss'
+
 export interface ModelScopeCatalogLora {
   /** Canonical `owner/repo` model id from the model card. */
   id: string
@@ -37,9 +40,18 @@ export interface ModelScopeCatalogLora {
   /** Download count on the model card. */
   downloads: number
   /** Detected base checkpoint family. */
-  base: 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3' | undefined
+  base: ModelScopeCatalogBase | undefined
   /** Which ModelScope site this catalog row came from. */
   site: 'ai' | 'cn'
+  /** Cover / sample image URL served by ModelScope's own CDN, when published. */
+  coverUrl?: string
+  /** Trigger words documented by the LoRA's model card. */
+  triggerWords: string[]
+}
+
+/** Same-origin proxy URL for a ModelScope cover image (browser CDN access may be blocked). */
+export function modelScopeCoverProxyUrl(coverUrl: string | undefined): string | undefined {
+  return coverUrl === undefined ? undefined : `/api/dsh-imagegen/lora/cover?url=${encodeURIComponent(coverUrl)}`
 }
 
 const LORA_ID_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
@@ -60,7 +72,9 @@ const SEARCH_PAGE_SIZE = 30
 
 /** ModelScope web domain for the directory endpoint of one site. */
 export function modelScopeCatalogBaseUrl(site: 'ai' | 'cn'): string {
-  return site === 'cn' ? 'https://www.modelscope.cn' : 'https://modelscope.ai'
+  // The apex modelscope.ai host refuses/times out for the dolphin directory;
+  // www.modelscope.ai serves it (verified 2026-12-28: 200, ~1,299 MOSS LoRAs).
+  return site === 'cn' ? 'https://www.modelscope.cn' : 'https://www.modelscope.ai'
 }
 
 /** Directory endpoint URL for a channel's ModelScope site. */
@@ -70,12 +84,13 @@ export function modelScopeCatalogUrl(apiUrl: string): string | undefined {
 }
 
 /** API-inference base value for one base family. */
-function baseCatalogValue(base: 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3'): string {
+function baseCatalogValue(base: ModelScopeCatalogBase): string {
   switch (base) {
     case 'krea2': return 'KREA_2_TURBO'
     case 'qwen21': return 'QWEN_IMAGE_2_1'
     case 'zimage': return 'Z_IMAGE_TURBO'
     case 'minimax-h3': return 'MINIMAX_H3'
+    case 'moss': return 'MOSS_IMAGE_SFT'
   }
 }
 
@@ -125,7 +140,7 @@ interface ParseCatalogAttributes {
 }
 
 /** Extract canonical id, label and stats from one raw catalog row. */
-function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3' | undefined): ModelScopeCatalogLora | undefined {
+function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: ModelScopeCatalogBase | undefined): ModelScopeCatalogLora | undefined {
   if (!item || typeof item !== 'object') return undefined
   const record = item as Record<string, unknown>
   const museInfo = record.MuseInfo
@@ -153,7 +168,30 @@ function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: 'krea
     : typeof record.Name === 'string' ? record.Name : id
   const stars = typeof model.favoriteCount === 'number' ? model.favoriteCount : 0
   const downloads = typeof model.downloadedCount === 'number' ? model.downloadedCount : 0
-  return { id, label, stars, downloads, base, site }
+  // Official AIGC gallery uses MuseInfo.versions[0].coverImages[0].url;
+  // pending/rejected cover moderation is represented by csiStatus.
+  const versions = museInfo && typeof museInfo === 'object' && Array.isArray((museInfo as Record<string, unknown>).versions)
+    ? (museInfo as Record<string, unknown>).versions as unknown[]
+    : []
+  let coverUrl: string | undefined
+  for (const version of versions) {
+    if (!version || typeof version !== 'object') continue
+    const covers = (version as Record<string, unknown>).coverImages
+    if (!Array.isArray(covers)) continue
+    for (const cover of covers) {
+      if (!cover || typeof cover !== 'object') continue
+      const entry = cover as Record<string, unknown>
+      const status = typeof entry.csiStatus === 'string' ? entry.csiStatus : ''
+      if (status === 'AUDITING' || status === 'REJECTED') continue
+      const url = typeof entry.url === 'string' && /^https?:\/\//.test(entry.url) ? entry.url : ''
+      if (url !== '' && !/\.(?:mp4|webm)(?:\?|$)/i.test(url)) { coverUrl = url; break }
+    }
+    if (coverUrl !== undefined) break
+  }
+  const triggerWords = Array.isArray(record.TriggerWords)
+    ? [...new Set(record.TriggerWords.filter((word): word is string => typeof word === 'string' && word.trim() !== '').map(word => word.trim()))]
+    : []
+  return { id, label, stars, downloads, base, site, ...coverUrl === undefined ? {} : { coverUrl }, triggerWords }
 }
 
 /** Sort a catalog by popularity so the most useful rows surface first. */
@@ -166,8 +204,10 @@ function sortCatalog(items: ModelScopeCatalogLora[]): ModelScopeCatalogLora[] {
   return items
 }
 
-/** Fetch and merge a bounded number of directory pages for one base model. */
-async function fetchCatalogPages(apiUrl: string, base: 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3', pageCount: number, pageSize: number, name: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
+/** Fetch and merge a bounded number of directory pages for one base model.
+ *  The gallery only shows entries with a published cover image, matching the
+ *  official AIGC image-generation picker. */
+async function fetchCatalogPages(apiUrl: string, base: ModelScopeCatalogBase, pageCount: number, pageSize: number, name: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
   const site = modelScopeSiteOf(apiUrl) ?? 'cn'
   const baseValue = baseCatalogValue(base)
   const merged = new Map<string, ModelScopeCatalogLora>()
@@ -177,7 +217,7 @@ async function fetchCatalogPages(apiUrl: string, base: 'krea2' | 'qwen21' | 'zim
     if (result === undefined) continue
     for (const item of result.models) {
       const row = parseCatalogItem(item, site, base)
-      if (row !== undefined && !merged.has(row.id)) merged.set(row.id, row)
+      if (row !== undefined && row.coverUrl !== undefined && !merged.has(row.id)) merged.set(row.id, row)
     }
   }
   return sortCatalog([...merged.values()])
@@ -188,7 +228,7 @@ async function fetchCatalogPages(apiUrl: string, base: 'krea2' | 'qwen21' | 'zim
  * site's own directory, sorted by popularity. Each ModelScope site is queried
  * on its own host, so `.cn` and `.ai` never bleed into each other.
  */
-export async function fetchModelScopeCatalog(apiUrl: string, base: 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3', signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
+export async function fetchModelScopeCatalog(apiUrl: string, base: ModelScopeCatalogBase, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
   const site = modelScopeSiteOf(apiUrl)
   if (site === undefined) return []
   const endpoint = `${modelScopeCatalogBaseUrl(site)}/api/v1/dolphin/models`
@@ -217,7 +257,7 @@ export async function fetchModelScopeCatalog(apiUrl: string, base: 'krea2' | 'qw
  * Search the site's LoRA directory by name for a base model. Uses ModelScope's
  * own `Name` filter so the long tail of a 5,000+ LoRA base stays reachable.
  */
-export async function searchModelScopeCatalog(apiUrl: string, base: 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3', query: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
+export async function searchModelScopeCatalog(apiUrl: string, base: ModelScopeCatalogBase, query: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
   const trimmed = query.trim()
   if (trimmed === '' || modelScopeSiteOf(apiUrl) === undefined) return []
   return fetchCatalogPages(apiUrl, base, 1, SEARCH_PAGE_SIZE, trimmed.slice(0, 60), signal)

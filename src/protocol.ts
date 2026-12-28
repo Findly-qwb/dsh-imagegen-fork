@@ -753,6 +753,7 @@ export const LORA_PREVIEW_API = {
   get: '/api/dsh-imagegen/lora/preview/get',
   run: '/api/dsh-imagegen/lora/preview/run',
   catalog: '/api/dsh-imagegen/lora/catalog',
+  cover: '/api/dsh-imagegen/lora/cover',
 } as const
 
 export const REVERSE_PROMPT_API = {

@@ -71,13 +71,12 @@ import {
 import { isModelScopeRun } from '../model-size.ts'
 import {
   MODELSCOPE_LORA_MAX_COUNT,
-  modelScopeLoraSuggestions,
   modelScopeLoraBaseOf,
   normalizeModelScopeLoraItems,
   normalizeModelScopeLoras,
   type ModelScopeLora,
 } from '../modelscope-loras.ts'
-import { type ModelScopeCatalogLora } from '../modelscope-lora-catalog.ts'
+import { modelScopeCoverProxyUrl, type ModelScopeCatalogLora } from '../modelscope-lora-catalog.ts'
 import { BASE_IMAGE_RATIOS, describeModel, imageRatiosFor, promptCharLimit } from '../model-catalog.ts'
 import { CHAT_IMAGE_EVENT, type ChatImageEventDetail, type ConversationService } from './conversation-sync.ts'
 import { useConversationImageAttachment } from './use-conversation-image-attachment.tsx'
@@ -977,24 +976,14 @@ export function ImageGenPanel(props: {
   const [compareModels, setCompareModels] = useState<string[]>(initialSettings.compareModels)
   /** Selected ModelScope LoRAs per upstream model id, persisted in local storage. */
   const [modelScopeLoras, setModelScopeLoras] = useState<Record<string, ModelScopeLora[]>>(initialSettings.modelScopeLoras ?? {})
-  const [loraDraftSelect, setLoraDraftSelect] = useState('')
-  const [loraDraftCustom, setLoraDraftCustom] = useState('')
+  /** Weight applied to LoRAs added from the gallery. */
   const [loraDraftWeight, setLoraDraftWeight] = useState('1')
   /** Dynamically discovered LoRA catalog for the current active upstream model. */
   const [activeLoraCatalog, setActiveLoraCatalog] = useState<readonly ModelScopeCatalogLora[]>([])
   /** Name-search text against the dynamic directory (empty = top list). */
   const [loraCatalogQuery, setLoraCatalogQuery] = useState('')
-  /** Feature A/B: public model-card info and a cached sample image for LoRAs. */
-  const [loraInfoOpen, setLoraInfoOpen] = useState(false)
-  const [loraInfo, setLoraInfo] = useState<import('../modelscope-lora-info.ts').ModelScopeLoraInfo | null>(null)
-  const [loraInfoRequestedId, setLoraInfoRequestedId] = useState('')
-  const [loraInfoLoading, setLoraInfoLoading] = useState(false)
-  const [loraInfoError, setLoraInfoError] = useState('')
-  const [loraPreviewPrompt, setLoraPreviewPrompt] = useState('a lovely cat playing on the grass, detailed lighting')
-  const [loraPreview, setLoraPreview] = useState<import('../lora-preview-store.ts').LoraPreview | null>(null)
-  const [loraPreviewBusy, setLoraPreviewBusy] = useState(false)
-  const [loraPreviewError, setLoraPreviewError] = useState('')
-  const [loraPreviewOpen, setLoraPreviewOpen] = useState(false)
+  /** Official-style gallery dialog for browsing LoRA sample images. */
+  const [loraGalleryOpen, setLoraGalleryOpen] = useState(false)
   const [compareDrawerOpen, setCompareDrawerOpen] = useState(false)
   const [modeImages, setModeImages] = useState<Record<GenerateMode, GeneratedImage[]>>({ text: [], edit: [] })
   const images = modeImages[generationMode]
@@ -3190,13 +3179,8 @@ export function ImageGenPanel(props: {
   const activeLoraChoice = loraTargetChoices.find(choice => modelChoiceKey(choice) === activeLoraChoiceKey)
   const activeLoraUpstream = activeLoraChoice === undefined ? '' : upstreamIdForChoice(activeLoraChoice)
   const activeLoraChannelUrl = config?.channels?.find(channel => channel.id === activeLoraChoice?.channelId)?.apiUrl ?? ''
-  const activeLoraSuggestions = modelScopeLoraSuggestions(activeLoraChannelUrl, activeLoraUpstream)
-  // Prefer the freshly fetched dynamic directory; fall back to the curated
-  // list only while the first load is still in flight. A non-empty search
-  // never falls back, so "no matches" is shown as empty instead of stale rows.
-  const loraDraftOptions = activeLoraCatalog.length > 0
-    ? activeLoraCatalog
-    : loraCatalogQuery.trim() !== '' ? [] : activeLoraSuggestions
+  // The dynamic directory queries only the active channel's own ModelScope
+  // site (.ai or .cn) and base model; the gallery reads that same catalog.
   useEffect(() => {
     if (activeLoraChannelUrl === '' || activeLoraUpstream === '') {
       setActiveLoraCatalog([])
@@ -3247,92 +3231,6 @@ export function ImageGenPanel(props: {
     // entry silently becomes 0.
     const adjusted = next.length > 1 ? rebalanceLoras(next) : next
     updateLoras(adjusted)
-  }
-  const draftLoraId = (loraDraftSelect || loraDraftCustom.trim()).trim()
-  const draftLoraWeightRaw = Number(loraDraftWeight)
-  const draftHasValidWeight = Number.isFinite(draftLoraWeightRaw) && draftLoraWeightRaw > 0 && draftLoraWeightRaw <= 1
-  const draftLoraWeight = Math.round(Math.max(0.001, Math.min(1, draftLoraWeightRaw)) * 1000) / 1000
-  // A draft LoRA can be previewed directly; running a preview adopts it into
-  // the selection so the subsequent generation uses the same LoRA.
-  const previewLoras = activeLoras.length > 0
-    ? activeLoras
-    : draftLoraId !== '' && draftHasValidWeight ? [{ id: draftLoraId, weight: draftLoraWeight }] : []
-  const loraPreviewPayload = {
-    channelId: activeLoraChoice?.channelId ?? '',
-    upstream: activeLoraUpstream,
-    loras: previewLoras,
-    prompt: loraPreviewPrompt.trim(),
-  }
-  const loraPreviewKey = `${loraPreviewPayload.channelId}\u0000${loraPreviewPayload.upstream}\u0000${previewLoras.map(item => `${item.id}:${item.weight}`).join(',')}\u0000${loraPreviewPayload.prompt}`
-  const loraPreviewRequestRef = useRef(0)
-  const loraInfoRequestRef = useRef(0)
-  const skipPreviewEffectKeyRef = useRef('')
-  useEffect(() => {
-    const requestId = ++loraPreviewRequestRef.current
-    if (skipPreviewEffectKeyRef.current === loraPreviewKey) {
-      skipPreviewEffectKeyRef.current = ''
-      return
-    }
-    setLoraPreview(null)
-    setLoraPreviewError('')
-    setLoraPreviewOpen(false)
-    setLoraPreviewBusy(false)
-    if (previewLoras.length === 0 || activeLoraUpstream === '' || loraPreviewPrompt.trim() === '') return
-    void api.loraPreviewGet(loraPreviewPayload).then(preview => {
-      if (loraPreviewRequestRef.current === requestId) setLoraPreview(preview)
-    }).catch(() => {})
-  }, [loraPreviewKey])
-  const openLoraInfo = (): void => {
-    const id = loraDraftSelect || loraDraftCustom.trim()
-    if (id === '') return
-    const requestId = ++loraInfoRequestRef.current
-    setLoraInfoOpen(true)
-    setLoraInfoRequestedId(id)
-    setLoraInfo(null)
-    setLoraInfoError('')
-    setLoraInfoLoading(true)
-    void api.loraInfo(activeLoraChoice?.channelId ?? '', id)
-      .then(info => {
-        if (loraInfoRequestRef.current !== requestId) return
-        if (info === undefined) setLoraInfoError(tt('lora.infoUnavailable'))
-        else setLoraInfo(info)
-      })
-      .catch(() => {
-        if (loraInfoRequestRef.current === requestId) setLoraInfoError(tt('lora.infoUnavailable'))
-      })
-      .finally(() => {
-        if (loraInfoRequestRef.current === requestId) setLoraInfoLoading(false)
-      })
-  }
-  const runLoraPreview = (force = false): void => {
-    if (loraPreviewBusy || previewLoras.length === 0 || loraPreviewPrompt.trim() === '') return
-    const requestId = ++loraPreviewRequestRef.current
-    if (activeLoras.length === 0 && draftLoraId !== '') {
-      addLora(draftLoraId, draftLoraWeight)
-      setLoraDraftSelect('')
-      setLoraDraftCustom('')
-      setLoraDraftWeight('1')
-      skipPreviewEffectKeyRef.current = loraPreviewKey
-    }
-    setLoraPreviewBusy(true)
-    setLoraPreviewError('')
-    void api.loraPreviewRun(loraPreviewPayload, force)
-      .then(result => {
-        if (loraPreviewRequestRef.current !== requestId) return
-        setLoraPreview(result.preview)
-        setLoraPreviewOpen(true)
-      })
-      .catch(error => {
-        if (loraPreviewRequestRef.current === requestId) setLoraPreviewError(errorMessage(error))
-      })
-      .finally(() => {
-        if (loraPreviewRequestRef.current === requestId) setLoraPreviewBusy(false)
-      })
-  }
-  const useLoraPreviewPrompt = (): void => {
-    if (loraPreview === null) return
-    setPrompt(loraPreview.prompt)
-    setLoraPreviewOpen(false)
   }
   const openCompareDrawer = (): void => {
     setCompareDrawerOpen(true)
@@ -4541,32 +4439,13 @@ export function ImageGenPanel(props: {
                     </div>
                   ) : null}
                   <div className={css.loraAddRow}>
-                    <input
-                      className={css.loraCustomInput}
-                      value={loraCatalogQuery}
-                      placeholder={tt('lora.searchPlaceholder')}
-                      aria-label={tt('lora.searchLabel')}
-                      onChange={event => setLoraCatalogQuery(event.target.value)}
-                    />
-                    <Select
-                      className={css.loraSelect}
-                      value={loraDraftSelect}
-                      aria-label={tt('lora.select')}
-                      disabled={loraDraftOptions.length === 0}
-                      onChange={value => { setLoraDraftSelect(value); if (value !== '') setLoraDraftCustom('') }}
-                    >
-                      <option value="">{loraDraftOptions.length === 0 ? tt('lora.noSuggestions') : tt('lora.selectPlaceholder')}</option>
-                      {loraDraftOptions.map(suggestion => (
-                        <option key={suggestion.id} value={suggestion.id}>{suggestion.label} · {suggestion.id}</option>
-                      ))}
-                    </Select>
-                    <input
-                      className={css.loraCustomInput}
-                      value={loraDraftCustom}
-                      placeholder={tt('lora.customPlaceholder')}
-                      aria-label={tt('lora.customId')}
-                      onChange={event => { setLoraDraftCustom(event.target.value); if (event.target.value !== '') setLoraDraftSelect('') }}
-                    />
+                    <button
+                      type="button"
+                      className={css.loraAddButton}
+                      data-lora-gallery-open=""
+                      title={tt('lora.galleryTitle')}
+                      onClick={() => setLoraGalleryOpen(true)}
+                    >{tt('lora.galleryOpen')} ({activeLoraCatalog.length})</button>
                     <input
                       type="number"
                       className={css.loraWeightInput}
@@ -4575,87 +4454,10 @@ export function ImageGenPanel(props: {
                       step={0.1}
                       value={loraDraftWeight}
                       aria-label={tt('lora.weightLabel')}
+                      title={tt('lora.weightLabel')}
                       onChange={event => setLoraDraftWeight(event.target.value)}
                     />
-                    <button
-                      type="button"
-                      className={css.loraAddButton}
-                      title={tt('lora.infoTitle')}
-                      aria-label={tt('lora.infoTitle')}
-                      disabled={loraDraftSelect === '' && loraDraftCustom.trim() === ''}
-                      onClick={openLoraInfo}
-                    >ⓘ</button>
-                    <button
-                      type="button"
-                      className={css.loraAddButton}
-                      title={tt('lora.add')}
-                      disabled={activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT || (loraDraftSelect === '' && loraDraftCustom.trim() === '') || activeLoras.some(item => item.id === (loraDraftSelect || loraDraftCustom.trim()))}
-                      onClick={() => {
-                        const weight = Number(loraDraftWeight)
-                        if (!Number.isFinite(weight) || weight <= 0 || weight > 1) return
-                        addLora(loraDraftSelect || loraDraftCustom, weight)
-                        setLoraDraftSelect('')
-                        setLoraDraftCustom('')
-                        setLoraDraftWeight('1')
-                      }}
-                    >{tt('lora.add')}</button>
                   </div>
-                  {loraInfoOpen ? (
-                    <div className={css.loraInfoCard} role="note">
-                      <div className={css.loraInfoHead}>
-                        <strong>{loraInfo?.title || loraInfoRequestedId}</strong>
-                        <button type="button" className={css.loraChipRemove} aria-label={tt('lora.infoClose')} onClick={() => setLoraInfoOpen(false)}>×</button>
-                      </div>
-                      {loraInfoLoading ? <span className={css.paramHint}>{tt('lora.infoLoading')}</span> : null}
-                      {loraInfoError !== '' ? <span className={css.paramHint} role="alert">{loraInfoError}</span> : null}
-                      {loraInfo !== null ? <>
-                        <span className={css.loraInfoMeta}>{loraInfo.id} · ★ {loraInfo.stars} · ↓ {loraInfo.downloads}</span>
-                        {loraInfo.description !== '' ? <p className={css.loraInfoDesc}>{loraInfo.description}</p> : null}
-                        {loraInfo.triggers.length > 0 ? <p className={css.loraInfoDesc}>{tt('lora.triggers')}：{loraInfo.triggers.join(' / ')}</p> : null}
-                        <a className={css.loraInfoLink} href={loraInfo.url} target="_blank" rel="noreferrer">{tt('lora.openModelPage')}</a>
-                        <button
-                          type="button"
-                          className={css.loraAddButton}
-                          disabled={activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT || activeLoras.some(item => item.id === loraInfoRequestedId)}
-                          onClick={() => {
-                            addLora(loraInfoRequestedId, 1)
-                            setLoraInfoOpen(false)
-                            setLoraDraftSelect('')
-                            setLoraDraftCustom('')
-                            setLoraDraftWeight('1')
-                          }}
-                        >{activeLoras.some(item => item.id === loraInfoRequestedId) ? tt('lora.alreadyAdded') : tt('lora.addToSelection')}</button>
-                      </> : null}
-                    </div>
-                  ) : null}
-                  <div className={css.loraPreviewRow}>
-                    <input
-                      className={css.loraCustomInput}
-                      value={loraPreviewPrompt}
-                      placeholder={tt('lora.previewPromptPlaceholder')}
-                      aria-label={tt('lora.previewPrompt')}
-                      onChange={event => setLoraPreviewPrompt(event.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className={css.loraAddButton}
-                      disabled={loraPreviewBusy || previewLoras.length === 0 || loraPreviewPrompt.trim() === '' || !lorasSumValid}
-                      onClick={() => runLoraPreview(false)}
-                    >{loraPreviewBusy ? tt('lora.previewRunning') : tt('lora.previewRun')}</button>
-                  </div>
-                  {loraPreviewError !== '' ? <span className={css.paramHint} role="alert">{loraPreviewError}</span> : null}
-                  {loraPreview !== null ? (
-                    <div className={css.loraPreviewCard}>
-                      <img src={loraPreview.dataUrl} alt={tt('lora.previewAlt')} hidden={!loraPreviewOpen} />
-                      <div className={css.loraPreviewActions}>
-                        <button type="button" className={css.loraAddButton} onClick={() => setLoraPreviewOpen(open => !open)}>
-                          {loraPreviewOpen ? tt('lora.previewHide') : tt('lora.previewShow')}
-                        </button>
-                        <button type="button" className={css.loraAddButton} disabled={loraPreviewBusy || !lorasSumValid} onClick={() => runLoraPreview(true)}>{tt('lora.previewRerun')}</button>
-                        <button type="button" className={css.loraAddButton} onClick={useLoraPreviewPrompt}>{tt('lora.previewUsePrompt')}</button>
-                      </div>
-                    </div>
-                  ) : null}
                   <span className={css.paramHint} role={!lorasSumValid ? 'alert' : undefined}>
                     {tt(!lorasSumValid ? 'lora.sumInvalid' : 'lora.hint', {
                       count: MODELSCOPE_LORA_MAX_COUNT,
@@ -5440,6 +5242,79 @@ export function ImageGenPanel(props: {
         />
       ) : null}
       <DiagnosticsPanel api={api} open={diagnosticsOpen} onClose={() => { setDiagnosticsOpen(false) }} />
+      {loraGalleryOpen ? createPortal(
+        <div className={css.loraGalleryBackdrop} role="dialog" aria-modal="true" aria-label={tt('lora.galleryTitle')} onMouseDown={event => { if (event.target === event.currentTarget) setLoraGalleryOpen(false) }}>
+          <section className={css.loraGallery}>
+            <header className={css.loraGalleryHeader}>
+              <div>
+                <strong>{tt('lora.galleryTitle')}</strong>
+                <span className={css.loraGallerySub}>{activeLoraUpstream} · {activeLoraChannelUrl.includes('.cn') ? 'ModelScope .cn' : 'ModelScope .ai'} · {activeLoraCatalog.length}</span>
+              </div>
+              <button type="button" className={css.loraGalleryClose} aria-label={tt('lora.galleryClose')} onClick={() => setLoraGalleryOpen(false)}>×</button>
+            </header>
+            <div className={css.loraGalleryToolbar}>
+              <input
+                className={css.loraGallerySearch}
+                value={loraCatalogQuery}
+                placeholder={tt('lora.searchPlaceholder')}
+                aria-label={tt('lora.searchLabel')}
+                onChange={event => setLoraCatalogQuery(event.target.value)}
+              />
+              <span className={css.paramHint}>{tt('lora.galleryHint')}</span>
+            </div>
+            <div className={css.loraGalleryGrid}>
+              {activeLoraCatalog.length === 0 ? <p className={css.loraGalleryEmpty}>{tt('lora.galleryEmpty')}</p> : activeLoraCatalog.map(item => {
+                const selected = activeLoras.some(entry => entry.id === item.id)
+                return (
+                  <div
+                    key={item.id}
+                    tabIndex={!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT ? -1 : 0}
+                    data-lora-card=""
+                    title={item.label}
+                    data-selected={selected ? '' : undefined}
+                    data-disabled={!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT ? '' : undefined}
+                    className={css.loraGalleryCard}
+                    style={{ display: 'flex', flexDirection: 'column', height: 'auto', minHeight: '220px', maxHeight: 'none', overflow: 'hidden' }}
+                    onClick={() => {
+                      if (!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT) return
+                      if (selected) updateLoras(rebalanceLoras(activeLoras.filter(entry => entry.id !== item.id)))
+                      else addLora(item.id, Number(loraDraftWeight) > 0 && Number(loraDraftWeight) <= 1 ? Number(loraDraftWeight) : 1)
+                    }}
+                    onKeyDown={event => {
+                      if (event.key !== 'Enter' && event.key !== ' ') return
+                      event.preventDefault()
+                      if (!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT) return
+                      if (selected) updateLoras(rebalanceLoras(activeLoras.filter(entry => entry.id !== item.id)))
+                      else addLora(item.id, Number(loraDraftWeight) > 0 && Number(loraDraftWeight) <= 1 ? Number(loraDraftWeight) : 1)
+                    }}
+                  >
+                    <div
+                      className={css.loraGalleryThumb}
+                      role="img"
+                      aria-label={item.label}
+                      style={{ height: '170px', width: '100%', minHeight: '170px', maxHeight: '170px', backgroundImage: `url("${modelScopeCoverProxyUrl(item.coverUrl)}")`, backgroundSize: 'cover', backgroundPosition: 'center', backgroundColor: '#1f2329' }}
+                    >
+                      <span className={css.loraGalleryBadge}>LoRA</span>
+                      {selected ? <span className={css.loraGallerySelected}>✓</span> : null}
+                      <div className={css.loraGalleryCaption}>
+                        <strong title={item.label}>{item.label}</strong>
+                        {item.triggerWords.length > 0 ? <span title={item.triggerWords.join(' / ')}>{item.triggerWords.join(' / ')}</span> : null}
+                      </div>
+                    </div>
+                    <div className={css.loraGalleryMeta}>
+                      <span className={css.loraGalleryId} title={item.id}>{item.id}</span>
+                      <span>★ {item.stars} · ↓ {item.downloads}</span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            <footer className={css.loraGalleryFooter}>
+              <button type="button" className={css.loraAddButton} onClick={() => setLoraGalleryOpen(false)}>{tt('lora.galleryDone')}</button>
+            </footer>
+          </section>
+        </div>, document.body,
+      ) : null}
     </div>
   )
 }

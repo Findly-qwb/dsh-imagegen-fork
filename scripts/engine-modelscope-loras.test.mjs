@@ -3,8 +3,8 @@ import test from 'node:test'
 import { generateImage } from '../src/engine.ts'
 import {
   MODELSCOPE_LORA_MAX_COUNT,
+  modelScopeLoraBaseOf,
   modelScopeLoraPayload,
-  modelScopeLoraSuggestions,
   normalizeModelScopeLoras,
 } from '../src/modelscope-loras.ts'
 
@@ -22,32 +22,14 @@ function captureRequests(t) {
   return calls
 }
 
-test('ModelScope LoRA suggestions are scoped by site and base model', () => {
-  const ai = modelScopeLoraSuggestions('https://api-inference.modelscope.ai', 'krea-community/Krea-2-Turbo')
-  const cn = modelScopeLoraSuggestions('https://api-inference.modelscope.cn', 'krea-community/Krea-2-Turbo')
-  const other = modelScopeLoraSuggestions('https://api.openai.com/v1', 'krea-community/Krea-2-Turbo')
-  assert.equal(other.length, 0)
-  assert.ok(ai.some(item => item.id === 'mmaastet/krea2-lora'))
-  assert.ok(ai.some(item => item.id === 'taeny1314/Krea-2-Turbo-TMH'))
-  assert.ok(!ai.some(item => item.id === 'jj3550945163/Krea-2-LORA'))
-  assert.ok(cn.some(item => item.id === 'jj3550945163/Krea-2-LORA'))
-  assert.ok(!cn.some(item => item.id === 'mmaastet/krea2-lora'))
-
-  const qwen = modelScopeLoraSuggestions('https://api-inference.modelscope.ai', 'Qwen/Qwen-Image-2.1-Turbo')
-  assert.ok(qwen.length > 0)
-  assert.ok(qwen.every(item => item.base === 'qwen21'))
-  assert.ok(!qwen.some(item => item.id === 'mmaastet/krea2-lora'))
-
-  const zimage = modelScopeLoraSuggestions('https://api-inference.modelscope.cn', 'Tongyi-MAI/Z-Image-Turbo')
-  assert.ok(zimage.length > 0)
-  assert.ok(zimage.every(item => item.base === 'zimage' && item.sites.includes('cn')))
-
-  const minimax = modelScopeLoraSuggestions('https://api-inference.modelscope.ai', 'MiniMax/MiniMax-H3-Image')
-  assert.ok(minimax.some(item => item.id === 'KookYan/KOOK-Minimax-H3-image-chenxing-AIGC'))
-  assert.ok(minimax.every(item => item.base === 'minimax-h3'))
-
-  const unknown = modelScopeLoraSuggestions('https://api-inference.modelscope.ai', 'some-org/Custom-Diffusion')
-  assert.equal(unknown.length, 0)
+test('ModelScope LoRA base models resolve to the dynamic directory families', () => {
+  assert.equal(modelScopeLoraBaseOf('krea-community/Krea-2-Turbo'), 'krea2')
+  assert.equal(modelScopeLoraBaseOf('krea/Krea-2-Turbo'), 'krea2')
+  assert.equal(modelScopeLoraBaseOf('Qwen/Qwen-Image-2.1-Turbo'), 'qwen21')
+  assert.equal(modelScopeLoraBaseOf('Tongyi-MAI/Z-Image-Turbo'), 'zimage')
+  assert.equal(modelScopeLoraBaseOf('MiniMax/MiniMax-H3-Image'), 'minimax-h3')
+  assert.equal(modelScopeLoraBaseOf('openmoss/MOSS-Image-SFT'), 'moss')
+  assert.equal(modelScopeLoraBaseOf('some-org/Custom-Diffusion'), undefined)
 })
 
 test('ModelScope LoRA payload works for non-Krea base models', async t => {

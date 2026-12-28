@@ -3484,6 +3484,194 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
   gap: 6px;
 }
 
+.loraGalleryBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgb(0 0 0 / 55%);
+}
+
+.loraGallery {
+  display: flex;
+  flex-direction: column;
+  width: min(900px, 92vw);
+  max-width: 900px;
+  max-height: 78vh;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-base);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 35%);
+  overflow: hidden;
+}
+
+.loraGalleryHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px 8px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.loraGalleryHeader > div { display: flex; flex-direction: column; gap: 3px; }
+
+.loraGallerySub {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.loraGalleryClose {
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.loraGalleryToolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 18px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.loraGallerySearch {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 7px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  font: inherit;
+  font-size: 12px;
+}
+
+.loraGalleryGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  grid-auto-rows: max-content;
+  align-items: start;
+  gap: 12px;
+  padding: 16px 18px;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  align-content: start;
+}
+
+.loraGalleryEmpty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 40px 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.loraGalleryCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 0 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  text-align: left;
+  overflow: hidden;
+  box-sizing: border-box;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+}
+
+.loraGalleryCard[aria-disabled='true'] { opacity: .55; cursor: default; }
+.loraGalleryCard[data-disabled] { opacity: .55; cursor: default; }
+.loraGalleryCard[data-selected] { border-color: var(--dsw-alias-brand-primary); box-shadow: 0 0 0 1px var(--dsw-alias-brand-primary); }
+
+.loraGalleryThumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: auto;
+  flex: none;
+  aspect-ratio: 1 / 1;
+  background: var(--dsw-alias-bg-layer-2);
+  overflow: hidden;
+}
+
+.loraGalleryThumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.loraGalleryBadge, .loraGallerySelected {
+  position: absolute;
+  top: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgb(0 0 0 / 62%);
+  color: #fff;
+  font-size: 10px;
+}
+
+.loraGalleryBadge { left: 6px; }
+.loraGallerySelected { right: 6px; background: var(--dsw-alias-brand-primary); }
+
+.loraGalleryCaption {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 18px 8px 7px;
+  background: linear-gradient(transparent, rgb(0 0 0 / 78%));
+  color: #fff;
+  font-size: 11px;
+}
+
+.loraGalleryCaption strong, .loraGalleryCaption span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.loraGalleryCaption span { font-size: 10px; opacity: .85; }
+
+.loraGalleryMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 8px;
+  font-size: 10px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.loraGalleryId {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.loraGalleryFooter {
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 18px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+
 /* --- footer: model dropdown + generate button (fixed under the scroll) -------- */
 
 .footer {

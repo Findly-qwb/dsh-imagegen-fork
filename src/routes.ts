@@ -22,6 +22,7 @@ import { SHARE_API, LORA_PREVIEW_API, isModelScopeInference } from './protocol.t
 import { fetchModelScopeLoraInfo } from './modelscope-lora-info.ts'
 import { fetchModelScopeCatalog, searchModelScopeCatalog } from './modelscope-lora-catalog.ts'
 import { modelScopeLoraBaseOf, normalizeModelScopeLoras } from './modelscope-loras.ts'
+import { readCachedCover, saveCachedCover } from './cover-cache.ts'
 import { loraPreviewKey, previewDataUrl, readLoraPreview, saveLoraPreview, type LoraPreview } from './lora-preview-store.ts'
 import { isLoopbackRequest, remoteSettingsMutationAllowed, requestAccessRejection, type RemoteAccess, type RemoteAccessConnection } from './remote-access.ts'
 import type { UpstreamConfig } from './engine.ts'
@@ -2444,6 +2445,74 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           writeJson(res, 200, { ok: true, username: typeof body.username === 'string' ? body.username : '', id: typeof body.id === 'number' ? body.id : undefined })
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'civitai-test-failed', message: messageOf(error) })
+        }
+      },
+    },
+    // ---------------------------------- ModelScope LoRA cover image proxy
+    // Browser <img> loads cannot rely on external CDN availability/CSP, so
+    // proxy only resources.modelscope.(cn|ai) cover-images through the host.
+    {
+      kind: 'exact',
+      path: LORA_PREVIEW_API.cover,
+      handler: async (req, res) => {
+        if (!authorize(req, res)) return
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { error: 'method not allowed' })
+          return
+        }
+        let target: URL
+        try {
+          target = new URL(req.url ?? '', 'http://localhost')
+        } catch {
+          writeJson(res, 400, { error: 'bad request' })
+          return
+        }
+        const url = target.searchParams.get('url') ?? ''
+        let parsed: URL
+        try {
+          parsed = new URL(url)
+        } catch {
+          writeJson(res, 400, { error: 'bad request' })
+          return
+        }
+        const host = parsed.hostname.toLowerCase()
+        const allowed = (host === 'resources.modelscope.cn' || host === 'resources.modelscope.ai')
+          && parsed.protocol === 'https:'
+          && parsed.pathname.startsWith('/cover-images/')
+        if (!allowed) {
+          writeJson(res, 400, { error: 'bad request' })
+          return
+        }
+        try {
+          const cached = await readCachedCover(url)
+          if (cached !== undefined) {
+            res.writeHead(200, { 'content-type': cached.mime, 'content-length': cached.bytes.length, 'cache-control': 'private, max-age=604800, immutable' })
+            res.end(cached.bytes)
+            return
+          }
+          const upstream = await fetch(parsed, { signal: AbortSignal.timeout(20_000) })
+          if (!upstream.ok) {
+            writeJson(res, 502, { error: `upstream HTTP ${upstream.status}` })
+            return
+          }
+          const mime = (upstream.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+          const bytes = Buffer.from(await upstream.arrayBuffer())
+          const safeMime = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime)
+            ? mime
+            : (bytes[0] === 0x89 && bytes[1] === 0x50 ? 'image/png'
+              : bytes[0] === 0xff && bytes[1] === 0xd8 ? 'image/jpeg'
+              : bytes[0] === 0x52 && bytes[1] === 0x49 ? 'image/webp'
+              : bytes[0] === 0x47 && bytes[1] === 0x49 ? 'image/gif'
+              : undefined)
+          if (safeMime === undefined || bytes.length === 0 || bytes.length > 10 * 1024 * 1024) {
+            writeJson(res, 502, { error: 'unsupported cover image' })
+            return
+          }
+          await saveCachedCover(url, safeMime, bytes)
+          res.writeHead(200, { 'content-type': safeMime, 'content-length': bytes.length, 'cache-control': 'private, max-age=604800, immutable' })
+          res.end(bytes)
+        } catch {
+          writeJson(res, 502, { error: 'cover fetch failed' })
         }
       },
     },
