@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { beforeEach } from 'node:test'
-import { clearModelScopeCatalogCache, fetchModelScopeCatalog, modelScopeCoverProxyUrl, searchModelScopeCatalog } from '../src/modelscope-lora-catalog.ts'
+import { clearModelScopeCatalogCache, fetchModelScopeCatalog, modelScopeCoverProxyUrl, resolveModelScopeCatalogTarget, searchModelScopeCatalog } from '../src/modelscope-lora-catalog.ts'
 
 const MODELSCOPE_AI = 'https://api-inference.modelscope.ai'
 const MODELSCOPE_CN = 'https://api-inference.modelscope.cn'
@@ -201,6 +201,57 @@ test('MOSS-Image models resolve to the MOSS_IMAGE_SFT directory on both sites', 
     const cnCalls = calls.filter(call => call.url.includes('www.modelscope.cn'))
     assert.equal(cnCalls.length, 2)
     assert.ok(cnCalls.every(call => call.body.Criterion[0].values[0] === 'MOSS_IMAGE_SFT'))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('dynamic base resolution falls back to SubVisionFoundation metadata for unknown models', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    calls.push(u)
+    if (u.includes('/api/v1/models/')) {
+      return Response.json({ Data: { AigcType: 'Checkpoint', SubVisionFoundation: 'SD_XL' } })
+    }
+    const body = JSON.parse(init.body)
+    return Response.json({ Data: { Model: { Models: [makeRawItem('owner/sdxl-lora', 'SDXL LoRA', 1, 10, 'https://resources.modelscope.ai/cover-images/sdxl.png', [])], TotalCount: 1 } } })
+  }
+  try {
+    clearModelScopeCatalogCache()
+    const target = await resolveModelScopeCatalogTarget('https://api-inference.modelscope.ai', 'HingXuan/WAI-illustrious-SDXL-v17')
+    assert.deepEqual(target, { filter: 'SD_XL' })
+    const items = await fetchModelScopeCatalog('https://api-inference.modelscope.ai', target)
+    assert.equal(items.length, 1)
+    assert.equal(items[0].id, 'owner/sdxl-lora')
+    // metadata lookup happened first, then the directory query with the SD_XL filter
+    assert.match(calls[0], /\/api\/v1\/models\/HingXuan\/WAI-illustrious-SDXL-v17$/)
+    const query = calls.find(c => c.includes('dolphin/models'))
+    assert.ok(query !== undefined)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('dynamic base resolution prefers curated families without metadata lookups', async () => {
+  const originalFetch = globalThis.fetch
+  let metadataCalls = 0
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/v1/models/')) metadataCalls++
+    return Response.json({ Data: {} })
+  }
+  try {
+    clearModelScopeCatalogCache()
+    assert.equal(await resolveModelScopeCatalogTarget('https://api-inference.modelscope.cn', 'krea/Krea-2-Turbo'), 'krea2')
+    assert.equal(await resolveModelScopeCatalogTarget('https://api-inference.modelscope.cn', 'openmoss/MOSS-Image-SFT'), 'moss')
+    assert.equal(metadataCalls, 0)
+    // unknown metadata -> undefined
+    assert.equal(await resolveModelScopeCatalogTarget('https://api-inference.modelscope.cn', 'someone/no-such-model'), undefined)
+    assert.equal(metadataCalls, 2)
+    // non-ModelScope channel must never query metadata
+    assert.equal(await resolveModelScopeCatalogTarget('https://api.openai.com/v1', 'someone/no-such-model'), undefined)
+    assert.equal(metadataCalls, 2)
   } finally {
     globalThis.fetch = originalFetch
   }

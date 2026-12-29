@@ -19,8 +19,8 @@ import { pickImageMetadata } from './image-metadata.ts'
 import { imageDimensions } from './image-dimensions.ts'
 import { ImageShareError, MAX_SHARE_IMAGE_BYTES, SHARE_PROBE_IMAGE, uploadSharedImage } from './image-share.ts'
 import { SHARE_API, LORA_PREVIEW_API } from './protocol.ts'
-import { fetchModelScopeCatalog, searchModelScopeCatalog } from './modelscope-lora-catalog.ts'
-import { modelScopeLoraBaseOf, normalizeModelScopeLoras } from './modelscope-loras.ts'
+import { fetchModelScopeCatalog, resolveModelScopeCatalogTarget, searchModelScopeCatalog } from './modelscope-lora-catalog.ts'
+import { normalizeModelScopeLoras } from './modelscope-loras.ts'
 import { isAllowedCoverUrl, readCachedCover, saveCachedCover } from './cover-cache.ts'
 import { isLoopbackRequest, remoteSettingsMutationAllowed, requestAccessRejection, type RemoteAccess, type RemoteAccessConnection } from './remote-access.ts'
 import type { UpstreamConfig } from './engine.ts'
@@ -2638,15 +2638,22 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         const view = channelViewOf()
         const channel = view.channels.find(candidate => candidate.id === channelId)
         const apiUrl = channel?.apiUrl ?? ''
-        const base = modelScopeLoraBaseOf(upstream)
-        if (base === undefined || apiUrl === '') {
+        if (apiUrl === '' || upstream === '') {
           writeJson(res, 200, { ok: true, items: [] })
           return
         }
         try {
+          // Curated families map first; any other ModelScope checkpoint falls
+          // back to its public `SubVisionFoundation` metadata value so new
+          // models work without editing source.
+          const target = await resolveModelScopeCatalogTarget(apiUrl, upstream)
+          if (target === undefined) {
+            writeJson(res, 200, { ok: true, items: [] })
+            return
+          }
           const items = query === ''
-            ? await fetchModelScopeCatalog(apiUrl, base)
-            : await searchModelScopeCatalog(apiUrl, base, query)
+            ? await fetchModelScopeCatalog(apiUrl, target)
+            : await searchModelScopeCatalog(apiUrl, target, query)
           writeJson(res, 200, { ok: true, items })
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'lora-catalog-failed', message: messageOf(error) })

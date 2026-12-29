@@ -72,7 +72,6 @@ import { isModelScopeRun } from '../model-size.ts'
 import {
   MODELSCOPE_LORA_MAX_COUNT,
   isValidModelScopeLoraId,
-  modelScopeLoraBaseOf,
   normalizeModelScopeLoraItems,
   normalizeModelScopeLoras,
   type ModelScopeLora,
@@ -3277,12 +3276,8 @@ export function ImageGenPanel(props: {
       setLoraCatalogLoading(false)
       return
     }
-    const base = modelScopeLoraBaseOf(activeLoraUpstream)
-    if (base === undefined) {
-      setActiveLoraCatalog({ key: loraCatalogTargetKey, items: [] })
-      setLoraCatalogLoading(false)
-      return
-    }
+    // The host resolves curated families first and falls back to the model's
+    // SubVisionFoundation metadata, so every ModelScope model is attempted.
     let cancelled = false
     setLoraCatalogLoading(true)
     // Debounce the name search so each keystroke does not hit the host route.
