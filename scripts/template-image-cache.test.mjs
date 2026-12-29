@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 // templates-store resolves its data root from the OS home directory at module
-// load, so point HOME at a throwaway directory before importing it.
+// load, so point HOME (POSIX) and USERPROFILE (Windows os.homedir()) at a
+// throwaway directory before importing it.
 const root = await mkdtemp(path.join(tmpdir(), 'dsh-template-images-'))
 process.env.HOME = root
+process.env.USERPROFILE = root
 process.env.DSH_HOME = root
 const { readTemplateImage, clearTemplateMemo, resetTemplateImageCacheForTests, setTemplateImageBudgetForTests, readTemplateThumb, saveTemplateThumb } = await import('../src/templates-store.ts')
 
