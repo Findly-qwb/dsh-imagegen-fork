@@ -11,13 +11,13 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { GenerationLoading } from './GenerationLoading'
 import { GenerationDurationBadge } from './GenerationDurationBadge.tsx'
-import { channelModelSupportsEdit, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
+import { channelModelSupportsEdit, EDIT_REFERENCE_MAX_BYTES, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
 import { pickImageMetadata } from '../image-metadata.ts'
 import { refNameForIndex, sanitizeRefName } from '../ref-name.ts'
 import { StudioResults, ImageResultMeta } from './StudioResults.tsx'
 import { ImageActionMenu, type ImageMenuAction, type ImageMenuGroup } from './ImageActionMenu.tsx'
 import { readHistorySelection, writeHistorySelection } from './history-selection.ts'
-import { newStudioRun, orderedStudioChoices, readStudioRuns, replaceStudioSlot, slotsForTask, studioRetryRequest, studioTaskIds, writeStudioRuns, type StudioRun, type StudioRuns, type StudioSlot } from './studio-state.ts'
+import { imageByteLength, newStudioRun, orderedStudioChoices, readStudioRuns, regenerationTargets, replaceStudioSlot, slotsForTask, studioRetryRequest, studioTaskIds, submitBatch, writeStudioRuns, type StudioRun, type StudioRuns, type StudioSlot } from './studio-state.ts'
 import { MaskEditor } from './MaskEditor.tsx'
 import { createPortal } from 'react-dom'
 import { ChartColumn, Check, ChevronLeft, ChevronRight, ChevronsLeft, Folder, FolderPlus, ImagePlus, Inbox, LayoutGrid, Maximize2, MessageSquare, MoreHorizontal, Pencil, Plus, SlidersHorizontal, Sparkles, Paintbrush, SquarePlus, Trash2, X } from 'lucide-react'
@@ -336,6 +336,25 @@ function useCurrentSessionId(selection: SessionSelection | undefined): SessionId
   const getSnapshot = useCallback(() => selection?.current(), [selection])
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
+
+function centerHistoryVersion(button: HTMLButtonElement | null): void {
+  if (!button?.parentElement) return
+  const strip = button.parentElement
+  strip.scrollLeft = button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2
+}
+
+function enableVersionWheel(strip: HTMLDivElement | null): void {
+  if (!strip) return
+  strip.onwheel = event => {
+    if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY || strip.scrollWidth <= strip.clientWidth) return
+    const direction = Math.sign(event.deltaY)
+    const end = strip.scrollWidth - strip.clientWidth
+    if (direction > 0 ? strip.scrollLeft >= end - 1 : strip.scrollLeft <= 1) return
+    event.preventDefault()
+    strip.scrollLeft += direction * (strip.clientWidth + 2) / 3
+  }
+}
+
 
 /** Find the host mounted in the shell's left navigation region. */
 function useSidebarHistoryHost(): HTMLDivElement | null {
@@ -1129,6 +1148,8 @@ export function ImageGenPanel(props: {
   const [historyModelFilter, setHistoryModelFilter] = useState('all')
   const [historyRatioFilter, setHistoryRatioFilter] = useState('all')
   const [historyCategories, setHistoryCategories] = useState<HistoryCategory[]>([])
+  const [showHistoryFilters, setShowHistoryFilters] = useState(false)
+  const [showFolders, setShowFolders] = useState(false)
   const [historyCategoryFilter, setHistoryCategoryFilter] = useState<string | null>(null)
   const [historyCategoryDraft, setHistoryCategoryDraft] = useState<string | null>(null)
   const [historySelectionCleared, setHistorySelectionCleared] = useState(false)
@@ -1274,6 +1295,8 @@ export function ImageGenPanel(props: {
    *  completes, the remaining slots are resubmitted with it as their shared
    *  reference so every image in the set shows the same product. */
   const [ecommerceAnchor, setEcommerceAnchor] = useState<{ projectId: string; mainTaskIds: string[]; remaining: GenerateRequest[] } | null>(null)
+  const anchorRef = useRef(ecommerceAnchor)
+  anchorRef.current = ecommerceAnchor
   const [ecommerceRefOpen, setEcommerceRefOpen] = useState(false)
   const [configCollapsed, setConfigCollapsed] = useState(readConfigCollapsed)
   const [configResizing, setConfigResizing] = useState(false)
@@ -1326,24 +1349,42 @@ export function ImageGenPanel(props: {
 
   useEffect(() => () => { delete document.documentElement.dataset.dshImagegenChatCollapsed }, [])
 
+  const submitGroup = async <T extends GenerateRequest | EcommerceResultItem>(items: T[], submit: (item: T) => Promise<GenerationTask>): Promise<GenerationTask[]> => {
+    const { accepted, rejected } = await submitBatch(items, submit)
+    if (rejected.length > 0) {
+      const errors = rejected.map(({ item, reason }) => {
+        const label = 'source' in item ? item.label : item.slotKey || [item.channelId, item.model].filter(Boolean).join('/')
+        return `${label}: ${errorMessage(reason)}`
+      }).join('; ')
+      setError(items.length === 1 ? errorMessage(rejected[0]!.reason) : tt('tasks.submitPartial', { accepted: accepted.length, total: items.length, errors }))
+    }
+    if (accepted.length > 0) {
+      const ids = new Set(accepted.map(task => task.id))
+      for (const id of ids) submittedTaskIdsRef.current.add(id)
+      // A quick sibling may already have completed during a slower submission.
+      setTasks(previous => [...accepted.filter(task => !previous.some(old => old.id === task.id)), ...previous])
+    }
+    return accepted
+  }
+
   // Main-image anchor chain: when the main image task of a product set
   // completes, resubmit the remaining slots with the generated main image as
   // their shared reference. Cleared up front so a re-render cannot double-
   // submit; failures surface as a canvas error.
   useEffect(() => {
-    if (ecommerceAnchor === null) return
+    if (ecommerceAnchor === null || anchorRef.current !== ecommerceAnchor) return
     const anchor = ecommerceAnchor
     const mains = tasks.filter(task => anchor.mainTaskIds.includes(task.id))
     if (mains.length === 0) return
-    if (mains.every(task => task.status === 'failed' || task.status === 'cancelled')) {
-      setEcommerceAnchor(null)
-      setError(tt('ecommerce.anchorFailed'))
+    const image = mains.flatMap(task => task.result?.images ?? []).find(image => imageByteLength(image.b64) <= EDIT_REFERENCE_MAX_BYTES)
+    if (!image && (mains.length < anchor.mainTaskIds.length || mains.some(task => task.status === 'running' || task.status === 'queued'))) return
+    anchorRef.current = null
+    setEcommerceAnchor(null)
+    if (!image) {
+      setError(tt(mains.some(task => task.result?.images.length) ? 'ecommerce.anchorTooLarge' : 'ecommerce.anchorFailed'))
       return
     }
-    const done = mains.find(task => task.status === 'completed' && task.result !== undefined && task.result.images.length > 0)
-    if (done === undefined) return
-    setEcommerceAnchor(null)
-    const dataUrl = srcOf(done.result!.images[0]!)
+    const dataUrl = srcOf(image)
     const requests = anchor.remaining.map(request => ({
       ...request,
       mode: 'edit' as const,
@@ -1351,12 +1392,8 @@ export function ImageGenPanel(props: {
       refName: 'set-main-anchor',
       prompt: withAnchorNote(request.prompt),
     }))
-    void Promise.all(requests.map(request => api.taskSubmit(request)))
-      .then(submitted => {
-        for (const task of submitted) submittedTaskIdsRef.current.add(task.id)
-        setTasks(previous => [...submitted, ...previous])
-      })
-      .catch(caught => { setError(errorMessage(caught)) })
+    setEcommerceGenerating(true)
+    void submitGroup(requests, request => api.taskSubmit(request)).finally(() => setEcommerceGenerating(false))
   }, [api, tasks, ecommerceAnchor])
 
 
@@ -1518,19 +1555,13 @@ export function ImageGenPanel(props: {
       }]
     })
   }, [historyGroups, historyQuery, historyModelFilter, historyRatioFilter])
-  const historyPartitions = useMemo(() => {
-    const unfiled: HistoryEntry[] = []
-    for (const group of filteredHistory) {
-      for (const entry of group.entries) {
-        const categoryId = entry.categoryId
-        if (categoryId === undefined || !historyKnownCategoryIds.has(categoryId)) {
-          unfiled.push(entry)
-        }
-      }
-    }
-    return { unfiled: groupHistoryEntries(unfiled) }
+  // Keep the canonical key and full membership even when a filter hides the parent.
+  const unfiledGroups = useMemo(() => {
+    return filteredHistory.flatMap(group => {
+      const entries = group.entries.filter(entry => entry.categoryId === undefined || !historyKnownCategoryIds.has(entry.categoryId))
+      return entries.length === 0 ? [] : [{ ...group, entries }]
+    })
   }, [filteredHistory, historyKnownCategoryIds])
-  const unfiledGroups = historyPartitions.unfiled
   const folderSourceGroups = useMemo(() => {
     const groupsByCategory = new Map<string, HistoryGroup[]>()
     for (const group of filteredHistory) {
@@ -1544,22 +1575,24 @@ export function ImageGenPanel(props: {
     }
     return groupsByCategory
   }, [filteredHistory, historyKnownCategoryIds])
-  const selectedHistoryTaskGroups = historyCategoryFilter === null || historyCategoryFilter === HISTORY_UNCATEGORIZED
-    ? unfiledGroups
-    : []
+  const browsingFolders = showFolders || (historyCategoryFilter !== null && historyCategoryFilter !== HISTORY_UNCATEGORIZED)
+  const revealFolders = browsingFolders || historyDraggingKey !== null
+  const selectedHistoryTaskGroups = historyCategoryFilter === null && !browsingFolders
+    ? filteredHistory
+    : historyCategoryFilter === null || historyCategoryFilter === HISTORY_UNCATEGORIZED ? unfiledGroups : []
   const pagedHistory = selectedHistoryTaskGroups
   const historyPageCount = Math.max(1, Math.ceil(pagedHistory.length / HISTORY_PAGE_SIZE))
   const visibleHistoryPage = Math.min(historyPage, historyPageCount)
   const historyPageStart = (visibleHistoryPage - 1) * HISTORY_PAGE_SIZE
   const pageGroups = pagedHistory.slice(historyPageStart, historyPageStart + HISTORY_PAGE_SIZE)
   const outsideGroups = pageGroups
-  const visibleHistoryGroups = visibleHistoryCategories.flatMap(({ category, expanded }) =>
+  const visibleHistoryGroups = !browsingFolders ? outsideGroups : visibleHistoryCategories.flatMap(({ category, expanded }) =>
     expanded ? folderSourceGroups.get(category.id) ?? [] : []).concat(outsideGroups)
   useEffect(() => {
     setExpandedHistoryGroups(previous => {
       const next = new Set([...previous].filter(key => historyGroups.some(group => group.key === key)))
       for (const group of historyGroups) {
-        if (group.entries.length > 1 && group.entries.length <= 3 && !seededHistoryExpansion.current.has(group.key)) {
+        if (group.entries.length > 1 && !seededHistoryExpansion.current.has(group.key)) {
           seededHistoryExpansion.current.add(group.key)
           next.add(group.key)
         }
@@ -1716,12 +1749,15 @@ export function ImageGenPanel(props: {
           // The host's poll feed is bounded. Restore current cards by id even
           // when a busy host has pushed them outside the newest 100 summaries.
           const feedIds = new Set(summaries.map(task => task.id))
-          const retained = await Promise.all([...studioTaskIds(studioRunsRef.current)].filter(id => !feedIds.has(id)).map(async id => {
+          const watched = studioTaskIds(studioRunsRef.current)
+          for (const id of anchorRef.current?.mainTaskIds ?? []) watched.add(id)
+          const retained = await Promise.all([...watched].filter(id => !feedIds.has(id)).map(async id => {
             const held = previousById.get(id)
             if (held?.result !== undefined || lostStudioTaskIdsRef.current.has(id)) return held
             try { return await api.taskGet(id) } catch (caught) {
               if (!(caught instanceof ImageGenApiError) || caught.code !== 'not-found') return held
               lostStudioTaskIdsRef.current.add(id)
+              if (held && anchorRef.current?.mainTaskIds.includes(id)) return { ...held, status: 'failed' as const, error: tt('ecommerce.anchorFailed') }
               for (const run of Object.values(studioRunsRef.current)) {
                 const slot = run?.slots.find(slot => slot.taskId === id)
                 if (run !== null && slot !== undefined) return { id, request: { mode: run.mode, prompt: run.prompt, model: slot.model, channelId: slot.channelId, size: 'auto', quality: 'auto', detail: '', n: 1 }, status: 'failed' as const, createdAt: 0, error: held?.error ?? tt('canvas.taskLost') }
@@ -1745,7 +1781,7 @@ export function ImageGenPanel(props: {
               && previous?.result === undefined
               && (submittedTaskIdsRef.current.has(summary.id)
                 || observedTaskIdsRef.current.has(summary.id)
-                || studioTaskIds(studioRunsRef.current).has(summary.id)
+                || watched.has(summary.id)
                 || summary.createdAt >= taskPollStartedAtRef.current)
           })
           const fetched = await Promise.all(needsHydration.map(async summary => {
@@ -2081,6 +2117,7 @@ export function ImageGenPanel(props: {
         setError(tt('edit.modelLimit', { count: referenceLimit }))
         return
       }
+      if (tab === 'edit' && !editReferences.confirmSubmission()) return
       const comparisonId = newComparisonId()
       if (targetCategory === undefined && historyCategoryFilter !== null) selectHistoryOverview(null)
       const comparisonFields = { comparisonId, comparisonModels: targetChoices.map(choice => choice.model) }
@@ -2088,16 +2125,15 @@ export function ImageGenPanel(props: {
       pendingHistoryRestores.current.delete(baseRequest.mode)
       setHistoryIdForMode(baseRequest.mode, null)
       setGalleryIds(previous => ({ ...previous, [baseRequest.mode]: null }))
-      const submitted = await Promise.all(targetChoices.map(choice => api.taskSubmit({
+      const submitted = await submitGroup(targetChoices.map(choice => ({
         ...baseRequest,
         model: choice.model,
         ...choice.channelId === '' ? {} : { channelId: choice.channelId },
         ...lorasOfChoice(choice).length > 0 ? { loras: lorasOfChoice(choice) } : {},
         ...comparisonFields,
-      })))
-      for (const task of submitted) submittedTaskIdsRef.current.add(task.id)
+      })), request => api.taskSubmit(request))
+      if (submitted.length === 0) return
       if (targetCategory !== undefined) setCategoryExpansion(previous => new Map(previous).set(targetCategory, true))
-      setTasks(previous => [...submitted, ...previous.filter(item => !submitted.some(task => task.id === item.id))])
       if (viewRequestId === historyViewRequestRef.current) {
         goToHistoryPage(1)
         setComparison(null)
@@ -2186,9 +2222,8 @@ export function ImageGenPanel(props: {
       : []
     setEcommerceGenerating(true); setSubmitting(true); setError(null); setEcommerceProjectId(projectId); setEcommerceRestored(null); setEcommerceAnchor(null)
     try {
-      const submitted = await Promise.all(requests.map(request => api.taskSubmit(request)))
-      for (const task of submitted) submittedTaskIdsRef.current.add(task.id)
-      setTasks(previous => [...submitted, ...previous])
+      const submitted = await submitGroup(requests, request => api.taskSubmit(request))
+      if (submitted.length === 0) return
       setEcommercePreview(false)
       if (anchorChain) setEcommerceAnchor({ projectId, mainTaskIds: submitted.map(task => task.id), remaining })
     } catch (caught) { setError(errorMessage(caught)) } finally { setSubmitting(false); setEcommerceGenerating(false) }
@@ -2208,17 +2243,15 @@ export function ImageGenPanel(props: {
 
   /** Re-run every image of one slot with its original request. */
   const regenerateEcommerceSlot = async (label: string): Promise<void> => {
-    if (ecommerceGenerating) return
-    const group = ecommerceMergedItems.filter(item => item.label === label)
-    if (group.length === 0) return
+    if (ecommerceGenerating || ecommerceAnchor !== null) return
+    const group = regenerationTargets(ecommerceMergedItems, label)
+    if (group.length === 0 || group.some(item => item.status === 'queued' || item.status === 'running')) return
     setEcommerceGenerating(true)
     setError(null)
     try {
-      const submitted = await Promise.all(group.map(item => item.taskId === undefined
+      await submitGroup(group, item => item.taskId === undefined
         ? api.taskSubmit({ ...item.source })
-        : api.taskRetry(item.taskId)))
-      for (const task of submitted) submittedTaskIdsRef.current.add(task.id)
-      setTasks(previous => [...submitted, ...previous])
+        : api.taskRetry(item.taskId))
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -2491,7 +2524,7 @@ export function ImageGenPanel(props: {
       if (requestId !== historyViewRequestRef.current) return
       if (entry.mode === 'edit') {
         editReferences.restore(restoredRefs.map((image, index) => ({
-          dataUrl: srcOf(image), name: refNameForIndex(entry.refName, index), bytes: Math.floor(image.b64.length * 3 / 4),
+          dataUrl: srcOf(image), name: refNameForIndex(entry.refName, index), bytes: imageByteLength(image.b64),
           ...(index === 0 ? { parentId: entry.parentId, parentImageIndex: entry.parentImageIndex } : {}),
         })))
         if (restoredRefs.length === 0) setModeErrors(previous => ({ ...previous, edit: tt('iteration.missing') }))
@@ -2505,6 +2538,9 @@ export function ImageGenPanel(props: {
   }
 
   const continueEditing = (image: GeneratedImage, source?: GenerateRequest | HistoryEntry): void => {
+    // Validate before changing boards or overwriting the current prompt/preview.
+    if (!editReferences.replace({ dataUrl: srcOf(image), name: 'iteration.png', bytes: imageByteLength(image.b64),
+      parentId: image.historyId, parentImageIndex: image.historyImageIndex ?? 0 })) return
     const entry = image.historyId ? history.find(item => item.id === image.historyId) : undefined
     const settings = entry ?? source
     if (settings) applyHistorySettings({ key: settings.model, kind: 'single', entries: [settings as HistoryEntry], models: [settings.model] })
@@ -2514,8 +2550,7 @@ export function ImageGenPanel(props: {
     setGalleryIds(previous => ({ ...previous, edit: null }))
     setStudioRuns(previous => ({ ...previous, edit: null }))
     setImagesForMode('edit', [image])
-    editReferences.replace({ dataUrl: srcOf(image), name: 'iteration.png', bytes: Math.floor(image.b64.length * 3 / 4),
-      parentId: image.historyId, parentImageIndex: image.historyImageIndex ?? 0 })
+    setModeErrors(previous => ({ ...previous, edit: null }))
     setCompareEnabled(false)
     setPrompt('')
     openTab('edit')
@@ -2526,6 +2561,7 @@ export function ImageGenPanel(props: {
   }
 
   const selectHistoryOverview = (id: null | typeof HISTORY_UNCATEGORIZED): void => {
+    setShowFolders(false)
     setCategoryExpansion(new Map(historyCategories.map(category => [category.id, false])))
     setExpandedFolderCategories(new Set())
     selectHistoryCategory(id)
@@ -2777,8 +2813,21 @@ export function ImageGenPanel(props: {
 
   /** Remove every persisted row belonging to one or more history folders. */
   const deleteHistoryGroups = async (groups: HistoryGroup[], confirmMessage: string): Promise<void> => {
-    if (groups.length === 0 || !window.confirm(confirmMessage)) return
+    if (groups.length === 0) return
     const ids = new Set(groups.flatMap(group => allGroupEntries(group).map(entry => entry.id)))
+    // Never widen a filtered action to include a hidden version. Bulk selection
+    // may also span pages or folders that have since been collapsed.
+    const visibleIds = new Set(visibleHistoryGroups.flatMap(group => group.entries.map(entry => entry.id)))
+    const hidden = [...ids].filter(id => !visibleIds.has(id)).length
+    if (hidden > 0) {
+      window.alert(tt('history.deleteHidden', { hidden }))
+      return
+    }
+    const affected = history.filter(entry => ids.has(entry.id))
+    const scope = tt('history.deleteScope', {
+      count: affected.length, images: affected.reduce((n, entry) => n + entry.images.length, 0),
+    })
+    if (!window.confirm(`${confirmMessage}\n${scope}`)) return
     setHistory(previous => previous.filter(entry => !ids.has(entry.id)))
     if (Object.values(historyIds).some(id => id !== null && ids.has(id))) {
       historyViewRequestRef.current += 1
@@ -3285,7 +3334,7 @@ export function ImageGenPanel(props: {
   const generateDisabled = submitting || modeModels.length === 0 || promptOverLimit || (tab === 'edit' && (editReferences.reading || referencePolicyWarning !== null))
   const ecommerceSlots = ecommerce.slots.filter(slot => slot.enabled && slot.count > 0)
   const ecommerceTotal = ecommerceSlots.reduce((total, slot) => total + slot.count, 0)
-  const ecommerceGenerateDisabled = submitting || ecommerceGenerating || ecommerceSlots.length === 0 || ecommerce.productName.trim() === '' || (ecommerce.language === 'custom' && effectiveEcommerceLanguage(ecommerce) === '')
+  const ecommerceGenerateDisabled = submitting || ecommerceGenerating || ecommerceAnchor !== null || ecommerceSlots.length === 0 || ecommerce.productName.trim() === '' || (ecommerce.language === 'custom' && effectiveEcommerceLanguage(ecommerce) === '')
   const ecommerceFileInput = useRef<HTMLInputElement>(null)
   /** Which group (主图/风格) the shared file input uploads into. */
   const ecommerceUploadRoleRef = useRef<'product' | 'style'>('product')
@@ -3327,7 +3376,7 @@ export function ImageGenPanel(props: {
       <header>
         <strong>{group.label}</strong>
         <span>{group.items.filter(item => item.status === 'completed').length}/{group.items.length}</span>
-        <button type="button" className={css.galleryBulkButton} disabled={ecommerceGenerating} onClick={() => { void regenerateEcommerceSlot(group.label) }}>{tt('ecommerce.results.regenerate')}</button>
+        <button type="button" className={css.galleryBulkButton} disabled={ecommerceGenerating || ecommerceAnchor !== null || group.items.some(item => item.status === 'queued' || item.status === 'running')} onClick={() => { void regenerateEcommerceSlot(group.label) }}>{tt('ecommerce.results.regenerate')}</button>
       </header>
       <div className={css.ecommerceGroupGrid}>
         {group.items.map(item => (
@@ -3417,13 +3466,13 @@ export function ImageGenPanel(props: {
 
   const addPreviewToEdit = (): void => {
     if (previewImage === null || preview === null) return
-    openTab('edit')
-    setError(null)
-    editReferences.replace({
+    if (!editReferences.replace({
       dataUrl: srcOf(previewImage),
-      bytes: Math.floor(previewImage.b64.length * 3 / 4) - (previewImage.b64.endsWith('==') ? 2 : previewImage.b64.endsWith('=') ? 1 : 0),
+      bytes: imageByteLength(previewImage.b64),
       name: `dsh-image-${preview.index + 1}.${extensionOf(previewImage.mime)}`,
-    })
+    })) { closePreview(); return }
+    openTab('edit')
+    setModeErrors(previous => ({ ...previous, edit: null }))
     if (prompt.trim() === '' && previewImage.revisedPrompt !== undefined) setPrompt(previewImage.revisedPrompt)
     closePreview()
   }
@@ -3467,11 +3516,19 @@ export function ImageGenPanel(props: {
   )
 
   const renderHistoryCard = (group: HistoryGroup) => {
-    const entry = group.entries[0]!
+    const entry = group.entries.find(item => item.id === viewingHistoryId) ?? group.entries[0]!
     const isComparison = group.models.length > 1
     const isActive = group.entries.some(item => item.id === viewingHistoryId)
     const imageCount = group.entries.reduce((total, item) => total + item.images.length, 0)
     const hasVersions = group.entries.length > 1
+    // Preserve numbering across filters, even if a restored root has a newer timestamp.
+    const versions = [...allGroupEntries(group)].reverse()
+    if (group.kind === 'thread') {
+      const root = versions.findIndex(item => group.key === `thread:${item.id}`)
+      if (root > 0) versions.unshift(...versions.splice(root, 1))
+    }
+    const versionNumbers = new Map(versions.map((item, index) => [item.id, index + 1]))
+    const visibleIds = new Set(group.entries.map(item => item.id))
     const expanded = expandedHistoryGroups.has(group.key)
     const selected = selectedHistoryGroups.has(group.key)
     const displayTitle = entry.title?.trim() || entry.prompt
@@ -3518,9 +3575,11 @@ export function ImageGenPanel(props: {
           type="button"
           className={css.historyMain}
           data-dsh-imagegen-history-main=""
+          title={[displayTitle, metadata, timestamp].join(' · ')}
           aria-current={isActive ? 'true' : undefined}
           onClick={() => {
             if (historySelectMode) toggleHistoryGroupSelection(group.key)
+            else if (entry !== group.entries[0]) void viewHistoryGroup({ key: entry.id, kind: 'single', entries: [entry], models: [entry.model] })
             else void viewHistoryGroup(group)
           }}
           aria-keyshortcuts="F2"
@@ -3585,11 +3644,20 @@ export function ImageGenPanel(props: {
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.5 4.5h11" /><path d="M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3" /><path d="M4.3 4.5l.6 8.1a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.6-8.1" /><path d="M6.7 7v4M9.3 7v4" /></svg>
             </button>
         </span>}
-        {hasVersions && expanded ? <div className={css.historyVersions} data-iteration-versions="">
-          {[...group.entries].reverse().map((version, index) => <button type="button" key={version.id} data-iteration-version={version.id}
-            onClick={() => { void viewHistoryGroup({ key: version.id, kind: 'single', entries: [version], models: [version.model] }) }}>
-            {tt('iteration.version', { version: index + 1 })}{version.parentId && group.entries.some(item => item.id === version.parentId) ? ` ← ${tt('iteration.version', { version: [...group.entries].reverse().findIndex(item => item.id === version.parentId) + 1 })}` : ''}
-          </button>)}
+        {hasVersions && expanded ? <div className={css.historyVersions} ref={enableVersionWheel} data-iteration-versions="">
+          {versions.map(version => {
+            if (!visibleIds.has(version.id)) return null
+            const parent = versionNumbers.get(version.parentId ?? '')
+            const number = versionNumbers.get(version.id)!
+            const label = tt('iteration.version', { version: number })
+              + (parent === undefined ? '' : ' ← ' + tt('iteration.version', { version: parent }))
+            return <button type="button" key={version.id} data-iteration-version={version.id}
+              aria-label={label} title={label} aria-pressed={version.id === entry.id}
+              ref={version.id === entry.id ? centerHistoryVersion : undefined}
+              onClick={() => { void viewHistoryGroup({ key: version.id, kind: 'single', entries: [version], models: [version.model] }) }}>
+              V{number}
+            </button>
+          })}
         </div> : null}
       </div>
     )
@@ -3662,14 +3730,20 @@ export function ImageGenPanel(props: {
 
       <div className={css.historyFilters}>
         <input className={css.historySearch} data-history-search="" name="history-search" autoComplete="off" value={historyQuery} onChange={event => { setHistoryQuery(event.target.value); revealHistoryMatches() }} placeholder={tt('history.search')} aria-label={tt('history.search')} />
-        <Select value={historyModelFilter} onChange={value => { setHistoryModelFilter(value); revealHistoryMatches() }} aria-label={tt('history.model')}>
-          <option value="all">{tt('history.allModels')}</option>
-          {[...new Set(history.flatMap(entry => modelsOfHistoryEntry(entry)))].map(option => <option key={option} value={option}>{option}</option>)}
-        </Select>
-        <Select value={historyRatioFilter} onChange={value => { setHistoryRatioFilter(value); revealHistoryMatches() }} aria-label={tt('history.ratio')}>
-          <option value="all">{tt('history.allRatios')}</option>
-          {[...new Set(history.map(entry => normalizeSize(entry.size)))].map(option => <option key={option} value={option}>{option}</option>)}
-        </Select>
+        <button type="button" className={css.historyFilterToggle} aria-expanded={showHistoryFilters}
+          aria-label={tt('history.filters')} title={tt('history.filters')}
+          data-filtered={historyModelFilter !== 'all' || historyRatioFilter !== 'all' ? '' : undefined}
+          onClick={() => setShowHistoryFilters(open => !open)}><SlidersHorizontal size={15} /></button>
+        <div className={css.historyFilterOptions} hidden={!showHistoryFilters}>
+          <Select value={historyModelFilter} onChange={value => { setHistoryModelFilter(value); revealHistoryMatches() }} aria-label={tt('history.model')}>
+            <option value="all">{tt('history.allModels')}</option>
+            {[...new Set(history.flatMap(entry => modelsOfHistoryEntry(entry)))].map(option => <option key={option} value={option}>{option}</option>)}
+          </Select>
+          <Select value={historyRatioFilter} onChange={value => { setHistoryRatioFilter(value); revealHistoryMatches() }} aria-label={tt('history.ratio')}>
+            <option value="all">{tt('history.allRatios')}</option>
+            {[...new Set(history.map(entry => normalizeSize(entry.size)))].map(option => <option key={option} value={option}>{option}</option>)}
+          </Select>
+        </div>
       </div>
 
       {historySelectMode ? (
@@ -3681,10 +3755,10 @@ export function ImageGenPanel(props: {
         </div>
       ) : null}
       <div ref={historyListRef} className={css.historyList} data-history-list="" onWheel={event => { event.stopPropagation() }}>
-        <section className={css.historyCategories} data-history-categories aria-label={tt('history.categories')} onClickCapture={captureCategoryPositions}>
+        <section className={css.historyCategories} data-history-categories data-open={revealFolders ? '' : undefined} aria-label={tt('history.categories')} onClickCapture={captureCategoryPositions}>
           <div className={css.historyCategoryFilters} data-history-category-filters="">
-            <div className={css.historyCategoryRow} data-active={selectedHistoryCategory === null ? '' : undefined}>
-              <button type="button" className={css.historyCategoryPick} data-history-category-all="" aria-pressed={selectedHistoryCategory === null} aria-label={tt('history.categoryAllLabel', { count: historyTaskCount })} title={tt('history.categoryAllHint')} onClick={() => { selectHistoryOverview(null) }}>
+            <div className={css.historyCategoryRow} data-active={!browsingFolders && selectedHistoryCategory === null ? '' : undefined}>
+              <button type="button" className={css.historyCategoryPick} data-history-category-all="" aria-pressed={!browsingFolders && selectedHistoryCategory === null} aria-label={tt('history.categoryAllLabel', { count: historyTaskCount })} title={tt('history.categoryAllHint')} onClick={() => { selectHistoryOverview(null) }}>
                 <LayoutGrid size={13} aria-hidden="true" />
                 <span className={css.historyCategoryName}>{tt('history.categoryAll')}</span>
                 <span className={css.historyCategoryCount}>{historyTaskCount}</span>
@@ -3704,6 +3778,10 @@ export function ImageGenPanel(props: {
                 <span className={css.historyCategoryCount}>{historyUncategorizedTaskCount}</span>
               </button>
             </div>
+            <button type="button" className={css.folderTab} data-history-folders="" aria-pressed={browsingFolders}
+              onClick={() => { setShowFolders(true); selectHistoryCategory(null) }}>
+              <Folder size={13} />{tt('history.folders')}
+            </button>
           </div>
           <div className={css.historyCategoriesHeader}>
             <span className={css.historyCategoriesTitle}>{tt('history.myCategories')}</span>
@@ -3714,6 +3792,7 @@ export function ImageGenPanel(props: {
               disabled={historyCategoryBusy}
               title={tt('history.categoryNewHint')}
               onClick={() => {
+                setShowFolders(true)
                 cancelHistoryCategoryRename()
                 setHistoryCategoryDraft('')
                 setHistoryCategoryEditingId(null)
@@ -3790,7 +3869,7 @@ export function ImageGenPanel(props: {
                     </button>
                   </span>
                 </div>
-                {expanded && folderSourceGroups.has(category.id) && (
+                {browsingFolders && expanded && folderSourceGroups.has(category.id) && (
                   <div className={css.historyCategoryReveal} data-history-category-cards={category.id}>
                     <div className={css.historyCategoryCards}>
                       {folderSourceGroups.get(category.id)?.map(renderHistoryCard)}
