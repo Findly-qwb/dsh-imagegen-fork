@@ -1,6 +1,6 @@
 # Upstream sync notes (findly fork)
 
-本 fork 基于 `dickpy/dsh-imagegen` v1.27.3（基线 `40c078b`）。本地自定义功能按独立提交组织，方便同步 upstream 时逐块核对与 revert。
+本 fork 基于 `dickpy/dsh-imagegen` v1.27.4（基线 `136c9fd`）。本地自定义功能按独立提交组织，方便同步 upstream 时逐块核对与 revert。
 
 ## Remote
 
