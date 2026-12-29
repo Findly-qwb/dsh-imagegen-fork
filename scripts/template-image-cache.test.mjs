@@ -106,7 +106,7 @@ test('template card thumbnails are validated, cached and rejected outside the ac
   assert.equal(await saveTemplateThumb('vibeui', 'case444.jpg', 'data:image/png;base64,AAAA'), undefined, 'only JPEG thumbnails are accepted')
   assert.equal(await saveTemplateThumb('vibeui', 'case444.jpg', 'data:image/jpeg;base64,' + Buffer.alloc(200 * 1024, 1).toString('base64')), undefined, 'oversized thumbnails are rejected')
   const saved = await saveTemplateThumb('vibeui', 'case444.jpg', dataUrl)
-  assert.match(saved ?? '', /^[0-9a-f]{32}\.jpg$/, 'cache file is a hashed JPEG name')
+  assert.match(saved ?? '', /^[0-9a-f]{32}-384\.jpg$/, 'cache file is a hashed JPEG name carrying the thumbnail edge')
   assert.ok((await readTemplateThumb('vibeui', 'case444.jpg')) !== undefined, 'stored thumbnail round-trips')
   assert.equal(await readTemplateThumb('nope', 'case444.jpg'), undefined, 'unknown sources are rejected')
 })

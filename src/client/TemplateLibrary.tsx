@@ -54,9 +54,15 @@ function imageUrlOf(sourceId: string, item: TemplateCase): string {
   return `${TEMPLATES_API.image}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}`
 }
 
-/** Same-origin URL of the cached small card thumbnail for one reference image. */
+/** Edge length of the card thumbnails; must match TEMPLATE_THUMB_EDGE in templates-store.ts. */
+const THUMB_EDGE = 384
+const THUMB_QUALITY = 0.82
+
+/** Same-origin URL of the cached card thumbnail for one reference image.
+ *  The `v` query carries the thumbnail edge so a future size bump invalidates
+ *  the browser's cached copy of the previous (smaller) thumbnails too. */
 function thumbUrlOf(sourceId: string, item: TemplateCase): string {
-  return `${TEMPLATES_API.thumbnail}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}`
+  return `${TEMPLATES_API.thumbnail}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}?v=${THUMB_EDGE}`
 }
 
 /** References known to have no usable thumbnail cache this session. */
@@ -80,14 +86,14 @@ function makeTemplateThumb(api: ImageGenApi, sourceId: string, item: TemplateCas
           try {
             const width0 = image.naturalWidth || 1
             const height0 = image.naturalHeight || 1
-            const scale = Math.min(1, 256 / Math.max(width0, height0))
+            const scale = Math.min(1, THUMB_EDGE / Math.max(width0, height0))
             const canvas = document.createElement('canvas')
             canvas.width = Math.max(1, Math.round(width0 * scale))
             canvas.height = Math.max(1, Math.round(height0 * scale))
             const context = canvas.getContext('2d')
             if (context === null) { reject(new Error('canvas unavailable')); return }
             context.drawImage(image, 0, 0, canvas.width, canvas.height)
-            const encoded = canvas.toDataURL('image/jpeg', 0.72)
+            const encoded = canvas.toDataURL('image/jpeg', THUMB_QUALITY)
             if (!encoded.startsWith('data:image/jpeg;base64,')) { reject(new Error('thumbnail encoding failed')); return }
             resolve(encoded)
           } catch (error) { reject(error) }

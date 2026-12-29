@@ -901,6 +901,13 @@ async function fetchTemplateImage(def: TemplateSourceDef, ref: string, cacheFile
 /** Largest thumbnail the browser may upload; mirrors the history/gallery cache. */
 const MAX_THUMB_BYTES = 128 * 1024
 
+/**
+ * Edge length of the browser-generated card thumbnails. It is part of the
+ * on-disk file name and of the thumbnail URL, so bumping it invalidates every
+ * older (smaller, blurrier) cached thumbnail at once.
+ */
+export const TEMPLATE_THUMB_EDGE = 384
+
 /** Validated browser-generated JPEG thumbnail data URL → bytes. */
 function decodeTemplateThumb(dataUrl: string): Buffer | undefined {
   const match = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/u.exec(dataUrl.trim())
@@ -918,7 +925,7 @@ function decodeTemplateThumb(dataUrl: string): Buffer | undefined {
  */
 function thumbPathOf(sourceId: string, image: string): string | undefined {
   if (!isTemplateSourceId(sourceId)) return undefined
-  const name = `${createHash('sha256').update(image).digest('hex').slice(0, 32)}.jpg`
+  const name = `${createHash('sha256').update(image).digest('hex').slice(0, 32)}-${TEMPLATE_THUMB_EDGE}.jpg`
   return path.join(THUMB_CACHE_ROOT, sourceId, name)
 }
 
