@@ -25,7 +25,7 @@ import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CIVITAI_PROMPTLESS_PREFIX, DEFAULT_CIVITAI_PERIOD, DEFAULT_TEMPLATE_SOURCE_ID, TEMPLATE_SOURCES, isCivitaiPeriod, isPromptlessTemplate, type CivitaiPeriod, type TemplateCase, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
+import { CIVITAI_PROMPTLESS_PREFIX, DEFAULT_CIVITAI_PERIOD, DEFAULT_TEMPLATE_SOURCE_ID, TEMPLATE_SOURCES, isCivitaiPeriod, isPromptlessTemplate, isTemplateSourceId, type CivitaiPeriod, type TemplateCase, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
 
 /** Host-side fetch definition of one source (ids mirror TEMPLATE_SOURCES). */
 interface TemplateSourceDef {
@@ -127,6 +127,8 @@ const CATEGORY_ZH: Record<string, string> = {
 const DATA_DIR = path.join(homedir(), '.dsh', 'dsh-imagegen')
 const REFRESHED_DIR = path.join(DATA_DIR, 'templates')
 const IMAGE_CACHE_ROOT = path.join(DATA_DIR, 'template-images')
+/** Browser-generated small thumbnails for template cards (per source). */
+const THUMB_CACHE_ROOT = path.join(DATA_DIR, 'template-thumbs')
 /** Pre-1.6 single-source locations (vibeui fallbacks). */
 const LEGACY_SNAPSHOT_PATH = path.join(REFRESHED_DIR, 'cases.json')
 const LEGACY_IMAGE_DIR = IMAGE_CACHE_ROOT
@@ -411,6 +413,12 @@ export async function refreshCivitaiSource(options: { apiKey?: string; period?: 
 /** Strict legacy reference-image file names this store writes and serves. */
 const IMAGE_FILE_PATTERN = /^case\d+\.(jpg|jpeg|png|webp|gif)$/i
 
+/** Cache file names this store writes: legacy bare names or hashed URLs. */
+const CACHE_FILE_PATTERN = /^(?:case\d+\.(?:jpg|jpeg|png|webp|gif)|[0-9a-f]{32}(?:\.[a-z0-9]{2,5})?)$/i
+
+/** Total disk budget for mirrored reference images across every source. */
+const IMAGE_CACHE_BUDGET_BYTES = 256 * 1024 * 1024
+
 /** Absolute image URL length accepted from bundled/refreshed snapshots. */
 const MAX_IMAGE_URL_LENGTH = 4_000
 
@@ -426,6 +434,147 @@ const memos = new Map<string, TemplateListResult>()
 
 /** Per-file in-flight downloads, so a gallery scroll never double-fetches. */
 const inflightImages = new Map<string, Promise<{ data: Buffer; mime: string } | undefined>>()
+
+/** Valid image references of one active case list (built once per list). */
+const imageRefSets = new WeakMap<readonly TemplateCase[], Set<string>>()
+
+/** One cached reference-image file: where it lives, its size, last use (ms). */
+interface TemplateImageCacheEntry {
+  sourceId: string
+  file: string
+  size: number
+  at: number
+}
+
+/** In-memory mirror of the disk cache, loaded lazily on the first write. */
+const imageCacheEntries = new Map<string, TemplateImageCacheEntry>()
+let imageCacheBytes = 0
+let imageCacheBudgetBytes = IMAGE_CACHE_BUDGET_BYTES
+let imageCacheLoaded: Promise<void> | undefined
+let imageCacheWrites: Promise<void> = Promise.resolve()
+
+/** Stable key of one cached reference image. */
+function imageCacheKey(sourceId: string, file: string): string {
+  return `${sourceId}/${file}`
+}
+
+/** Valid image references of a memoized case list (WeakMap keeps one Set per list). */
+function imageRefsOf(list: TemplateListResult): Set<string> {
+  let refs = imageRefSets.get(list.cases)
+  if (refs === undefined) {
+    refs = new Set(list.cases.map(entry => entry.image))
+    imageRefSets.set(list.cases, refs)
+  }
+  return refs
+}
+
+/**
+ * Build the in-memory index of already-cached files from disk: every
+ * source-scoped file that matches the cache naming scheme, with its size and
+ * mtime (used as the initial last-use time after a restart). A cache inherited
+ * from an older build can exceed the budget: trim it right after indexing,
+ * sparing `keepKey` (the file that triggered the load).
+ */
+function loadImageCacheIndex(keepKey?: string): Promise<void> {
+  if (imageCacheLoaded !== undefined) return imageCacheLoaded
+  imageCacheLoaded = (async () => {
+    let sources: string[] = []
+    try {
+      const entries = await fs.readdir(IMAGE_CACHE_ROOT, { withFileTypes: true })
+      sources = entries.filter(entry => entry.isDirectory() && sourceDefOf(entry.name) !== undefined).map(entry => entry.name)
+    } catch {
+      return
+    }
+    for (const sourceId of sources) {
+      let files: string[] = []
+      try {
+        files = await fs.readdir(path.join(IMAGE_CACHE_ROOT, sourceId))
+      } catch {
+        continue
+      }
+      for (const file of files) {
+        if (!CACHE_FILE_PATTERN.test(file)) continue
+        try {
+          const stat = await fs.stat(path.join(IMAGE_CACHE_ROOT, sourceId, file))
+          if (!stat.isFile() || stat.size === 0) continue
+          imageCacheEntries.set(imageCacheKey(sourceId, file), { sourceId, file, size: stat.size, at: stat.mtimeMs })
+          imageCacheBytes += stat.size
+        } catch { /* vanished while scanning */ }
+      }
+    }
+    await evictImageCache(keepKey)
+  })()
+  return imageCacheLoaded
+}
+
+/**
+ * Mark a cache hit as most-recently-used. The in-memory timestamp always
+ * moves (eviction uses it); the file mtime (which survives restarts) is
+ * refreshed at most once a minute per file so a scroll through a gallery does
+ * not spam utimes calls.
+ */
+function touchImageCache(sourceId: string, file: string): void {
+  const key = imageCacheKey(sourceId, file)
+  const apply = (): void => {
+    const entry = imageCacheEntries.get(key)
+    if (entry === undefined) return
+    const now = Date.now()
+    const previous = entry.at
+    entry.at = now
+    if (now - previous < 60_000) return
+    void fs.utimes(path.join(IMAGE_CACHE_ROOT, sourceId, file), new Date(now), new Date(now)).catch(() => {})
+  }
+  if (imageCacheEntries.has(key)) apply()
+  else void loadImageCacheIndex(key).then(apply, () => {})
+}
+
+/** Remove least-recently-used cached files until the total fits the budget. */
+async function evictImageCache(keepKey?: string): Promise<void> {
+  if (imageCacheBytes <= imageCacheBudgetBytes) return
+  const ordered = [...imageCacheEntries.values()].sort((a, b) => a.at - b.at)
+  const victims: TemplateImageCacheEntry[] = []
+  for (const entry of ordered) {
+    if (imageCacheBytes <= imageCacheBudgetBytes) break
+    const entryKey = imageCacheKey(entry.sourceId, entry.file)
+    if (entryKey === keepKey) continue
+    imageCacheEntries.delete(entryKey)
+    imageCacheBytes -= entry.size
+    victims.push(entry)
+  }
+  await Promise.all(victims.map(async entry => {
+    try {
+      await fs.rm(path.join(IMAGE_CACHE_ROOT, entry.sourceId, entry.file), { force: true })
+    } catch {
+      // Keep the file counted so the next pass retries the eviction.
+      const entryKey = imageCacheKey(entry.sourceId, entry.file)
+      if (!imageCacheEntries.has(entryKey)) {
+        imageCacheEntries.set(entryKey, entry)
+        imageCacheBytes += entry.size
+      }
+    }
+  }))
+}
+
+/**
+ * Record one newly cached image, then evict least-recently-used files until
+ * the total fits the disk budget. Serialized so concurrent downloads never
+ * race the shared accounting.
+ */
+function recordImageCacheWrite(sourceId: string, file: string, size: number): Promise<void> {
+  const run = imageCacheWrites.then(async () => {
+    const key = imageCacheKey(sourceId, file)
+    await loadImageCacheIndex(key)
+    const previous = imageCacheEntries.get(key)
+    if (previous !== undefined) imageCacheBytes -= previous.size
+    imageCacheEntries.set(key, { sourceId, file, size, at: Date.now() })
+    imageCacheBytes += size
+    await evictImageCache(key)
+  })
+  // Keep the chain alive even if one pass rejects; callers fire-and-forget.
+  const safe = run.catch(() => {})
+  imageCacheWrites = safe
+  return safe
+}
 
 /** Resolve a registered source id to its fetch definition. */
 function sourceDefOf(sourceId: string): TemplateSourceDef | undefined {
@@ -738,12 +887,77 @@ async function fetchTemplateImage(def: TemplateSourceDef, ref: string, cacheFile
       const tmp = `${target}.tmp-${process.pid}`
       await fs.writeFile(tmp, data)
       await fs.rename(tmp, target)
+      // Eviction runs behind the response: the image is already fetched and
+      // the serialized writer keeps accounting consistent.
+      void recordImageCacheWrite(path.basename(cacheDir), cacheFile, data.byteLength)
     } catch {
       // A cache-write failure must not lose the already-fetched bytes.
     }
     return { data, mime }
   }
   return undefined
+}
+
+/** Largest thumbnail the browser may upload; mirrors the history/gallery cache. */
+const MAX_THUMB_BYTES = 128 * 1024
+
+/** Validated browser-generated JPEG thumbnail data URL → bytes. */
+function decodeTemplateThumb(dataUrl: string): Buffer | undefined {
+  const match = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/u.exec(dataUrl.trim())
+  if (match === null) return undefined
+  const data = Buffer.from(match[1]!, 'base64')
+  if (data.length === 0 || data.length > MAX_THUMB_BYTES) return undefined
+  if (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) return undefined
+  return data
+}
+
+/**
+ * Cache file of a browser-generated template thumbnail. The name hashes the
+ * image reference so any source id + reference pair is reproducible and the
+ * route never touches a caller-chosen path.
+ */
+function thumbPathOf(sourceId: string, image: string): string | undefined {
+  if (!isTemplateSourceId(sourceId)) return undefined
+  const name = `${createHash('sha256').update(image).digest('hex').slice(0, 32)}.jpg`
+  return path.join(THUMB_CACHE_ROOT, sourceId, name)
+}
+
+/** Verify a reference belongs to the source's active case list. */
+async function knownImageRefOf(sourceId: string, image: string): Promise<boolean> {
+  const def = sourceDefOf(sourceId)
+  if (def === undefined || !isAllowedImageRef(def, image)) return false
+  const list = await listTemplates(sourceId)
+  return imageRefsOf(list).has(image)
+}
+
+/** Read a cached browser-generated thumbnail for one known reference image. */
+export async function readTemplateThumb(sourceId: string, image: string): Promise<Buffer | undefined> {
+  if (!await knownImageRefOf(sourceId, image)) return undefined
+  const target = thumbPathOf(sourceId, image)
+  if (target === undefined) return undefined
+  try {
+    return await fs.readFile(target)
+  } catch {
+    return undefined
+  }
+}
+
+/** Store one browser-generated JPEG thumbnail; returns its cache file name. */
+export async function saveTemplateThumb(sourceId: string, image: string, dataUrl: string): Promise<string | undefined> {
+  if (!await knownImageRefOf(sourceId, image)) return undefined
+  const target = thumbPathOf(sourceId, image)
+  if (target === undefined) return undefined
+  const data = decodeTemplateThumb(dataUrl)
+  if (data === undefined) return undefined
+  try {
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    const tmp = `${target}.tmp-${process.pid}`
+    await fs.writeFile(tmp, data)
+    await fs.rename(tmp, target)
+  } catch {
+    return undefined
+  }
+  return path.basename(target)
 }
 
 /**
@@ -757,13 +971,16 @@ export async function readTemplateImage(sourceId: string, file: string): Promise
   if (def === undefined) return undefined
   if (!isAllowedImageRef(def, file)) return undefined
   const list = await listTemplates(sourceId)
-  if (!list.cases.some(entry => entry.image === file)) return undefined
+  if (!imageRefsOf(list).has(file)) return undefined
   const cacheDir = path.join(IMAGE_CACHE_ROOT, sourceId)
   const cacheFile = cacheFileOf(file)
   try {
     const data = await fs.readFile(path.join(cacheDir, cacheFile))
     const mime = mimeOfFile(cacheFile) ?? sniffImageMime(data)
-    if (mime !== undefined) return { data, mime }
+    if (mime !== undefined) {
+      touchImageCache(sourceId, cacheFile)
+      return { data, mime }
+    }
   } catch { /* fall through to legacy cache / download */ }
   if (def.legacyImageDir !== undefined && IMAGE_FILE_PATTERN.test(file)) {
     try {
@@ -787,4 +1004,17 @@ export async function readTemplateImage(sourceId: string, file: string): Promise
 /** Drop the in-memory list memos (tests). */
 export function clearTemplateMemo(): void {
   memos.clear()
+}
+
+/** Test hook: await in-flight cache writes, then drop the cache index. */
+export async function resetTemplateImageCacheForTests(): Promise<void> {
+  await imageCacheWrites
+  imageCacheEntries.clear()
+  imageCacheBytes = 0
+  imageCacheLoaded = undefined
+}
+
+/** Test hook: override the disk budget so eviction can be exercised cheaply. */
+export function setTemplateImageBudgetForTests(bytes: number | undefined): void {
+  imageCacheBudgetBytes = bytes !== undefined && Number.isFinite(bytes) && bytes > 0 ? Math.floor(bytes) : IMAGE_CACHE_BUDGET_BYTES
 }

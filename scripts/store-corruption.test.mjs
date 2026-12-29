@@ -82,9 +82,9 @@ test('gallery index, images, sync and queued tags stay in the starting root duri
   setStorageSyncHandler((kind, file) => saved.push([kind, file]))
   setImageDataRoot(a)
   // Switch after A's index was opened, before the image and index writes.
-  const readFile = fs.readFile
-  t.mock.method(fs, 'readFile', async (...args) => {
-    try { return await readFile(...args) } finally { setImageDataRoot(b) }
+  const stat = fs.stat
+  t.mock.method(fs, 'stat', async (...args) => {
+    try { return await stat(...args) } finally { setImageDataRoot(b) }
   }, { times: 1 })
   const [appended] = await Promise.all([
     appendGallery(galleryInput('here')),

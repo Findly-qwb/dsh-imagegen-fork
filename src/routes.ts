@@ -36,7 +36,7 @@ import { appendGallery, clearGallery, GalleryFolderError, listGallery, listGalle
 import type { GalleryContents, GalleryFolderAction, GalleryPlacement } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
 import { buildFilePreview } from './file-preview.ts'
-import { listTemplates, readTemplateImage, refreshCivitaiSource, refreshTemplates, sampleTemplates } from './templates-store.ts'
+import { listTemplates, readTemplateImage, readTemplateThumb, refreshCivitaiSource, refreshTemplates, sampleTemplates, saveTemplateThumb } from './templates-store.ts'
 import { addTemplateFavorite, listTemplateFavorites, removeTemplateFavorite } from './template-favorites.ts'
 import { testStorage, type StorageSyncConfig } from './storage-sync.ts'
 import { checkForUpdate, CURRENT_VERSION, installUpdate, updateInstallTarget, type UpdateHostContext } from './updater.ts'
@@ -177,6 +177,8 @@ export interface ImageGenRoutesDeps {
     refresh: (sourceId: string, options?: { apiKey?: string; period?: CivitaiPeriod }) => Promise<TemplateRefreshResult>
     sample: (count: number) => Promise<TemplateSample[]>
     readImage: (sourceId: string, file: string) => Promise<{ data: Buffer; mime: string } | undefined>
+    readThumb?: (sourceId: string, image: string) => Promise<Buffer | undefined>
+    saveThumb?: (sourceId: string, image: string, dataUrl: string) => Promise<string | undefined>
   }
   /** Optional Civitai credential for the template refresh (host-side only). */
   resolveCivitaiKey?: () => string
@@ -662,6 +664,8 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
     },
     sample: sampleTemplates,
     readImage: readTemplateImage,
+    readThumb: readTemplateThumb,
+    saveThumb: saveTemplateThumb,
   }
   const favorites = deps.favorites ?? {
     list: listTemplateFavorites,
@@ -753,8 +757,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
     base: string,
     readThumb: ((file: string) => Promise<Buffer | undefined>) | undefined,
     saveThumb: ((file: string, dataUrl: string) => Promise<string | undefined>) | undefined,
-  ): WebRoute[] => [
-    {
+  ): WebRoute[] => [    {
       kind: 'exact',
       path: base,
       handler: async (req, res) => {
@@ -2337,6 +2340,58 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           'cache-control': 'private, max-age=86400',
         })
         res.end(found.data)
+      },
+    },
+    // ---------------------------------- templates card thumbnails (cached)
+    {
+      kind: 'exact',
+      path: TEMPLATES_API.thumbnail,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const sourceId = typeof body?.source === 'string' ? body.source : ''
+        const image = typeof body?.image === 'string' ? body.image : ''
+        const dataUrl = typeof body?.dataUrl === 'string' ? body.dataUrl : ''
+        const saved = sourceId === '' || image === '' || templates.saveThumb === undefined
+          ? undefined
+          : await templates.saveThumb(sourceId, image, dataUrl).catch(() => undefined)
+        if (saved === undefined) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'invalid template thumbnail' })
+          return
+        }
+        writeJson(res, 200, { ok: true, url: `${TEMPLATES_API.thumbnail}/${encodeURIComponent(sourceId)}/${encodeURIComponent(image)}` })
+      },
+    },
+    {
+      kind: 'prefix',
+      path: TEMPLATES_API.thumbnail,
+      handler: async (req, res) => {
+        if (!authorize(req, res)) return
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { error: `method not allowed: ${req.method}` })
+          return
+        }
+        const raw = imageFileFrom(req.url, TEMPLATES_API.thumbnail)
+        const slash = raw?.indexOf('/') ?? -1
+        const sourceId = slash > 0 ? raw!.slice(0, slash) : ''
+        const image = slash > 0 ? raw!.slice(slash + 1) : ''
+        if (sourceId === '' || !isTemplateSourceId(sourceId) || image === '' || templates.readThumb === undefined) {
+          writeJson(res, 404, { error: 'not found' })
+          return
+        }
+        // The backend validates that the reference belongs to the source's
+        // active case list and maps it to its hashed cache file.
+        const data = await templates.readThumb(sourceId, image).catch(() => undefined)
+        if (data === undefined) {
+          writeJson(res, 404, { error: 'not found' })
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'image/jpeg',
+          'content-length': data.length,
+          'cache-control': 'private, max-age=86400',
+        })
+        res.end(data)
       },
     },
     // ------------------------------------------ template favorites: list

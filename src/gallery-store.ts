@@ -174,17 +174,38 @@ async function quarantineIndex(root: string): Promise<void> {
   }
 }
 
+/** Parsed index memo: list requests reuse the parsed rows while the file is
+ *  unchanged instead of re-reading and re-parsing the whole index. Callers
+ *  always receive a private copy so in-place mutations never touch the memo. */
+const indexMemo = new Map<string, { signature: string; index: IndexFile }>()
+
+async function indexSignature(file: string): Promise<string> {
+  try {
+    const stat = await fs.stat(file)
+    return `${stat.size}:${stat.mtimeMs}`
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    throw error
+  }
+}
+
 /** Read the index, tolerating a missing/corrupt file. A corrupt file is backed
  *  up (see quarantineIndex) instead of being silently overwritten by the next
  *  write, so the previous gallery stays recoverable by hand. A failed read
  *  (EACCES, EBUSY, ...) is not "empty": reporting it as empty would let the
  *  next append replace the index without a backup. */
 async function readIndex(root: string): Promise<IndexFile> {
+  const file = indexPath(root)
+  const signature = await indexSignature(file)
+  const empty = (): IndexFile => ({ entries: [], folders: [] })
+  if (signature === 'missing') { indexMemo.delete(root); return empty() }
+  const memo = indexMemo.get(root)
+  if (memo !== undefined && memo.signature === signature) return structuredClone(memo.index)
   let raw: string
   try {
-    raw = await fs.readFile(indexPath(root), 'utf8')
+    raw = await fs.readFile(file, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { entries: [], folders: [] }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { indexMemo.delete(root); return empty() }
     throw error
   }
   let parsed: unknown
@@ -192,16 +213,19 @@ async function readIndex(root: string): Promise<IndexFile> {
     parsed = JSON.parse(raw)
   } catch {
     await quarantineIndex(root)
-    return { entries: [], folders: [] }
+    indexMemo.set(root, { signature, index: empty() })
+    return empty()
   }
   if (parsed === null || typeof parsed !== 'object') {
     await quarantineIndex(root)
-    return { entries: [], folders: [] }
+    indexMemo.set(root, { signature, index: empty() })
+    return empty()
   }
   const { entries, folders: rawFolders = [] } = parsed as { entries?: unknown; folders?: unknown }
   if (!Array.isArray(entries)) {
     await quarantineIndex(root)
-    return { entries: [], folders: [] }
+    indexMemo.set(root, { signature, index: empty() })
+    return empty()
   }
   const valid = entries.filter(isStoredEntry)
   const folders = Array.isArray(rawFolders) ? rawFolders.filter(isStoredFolder) : []
@@ -212,11 +236,22 @@ async function readIndex(root: string): Promise<IndexFile> {
     // on disk before the next write drops the invalid ones.
     await quarantineIndex(root)
   }
-  for (const entry of unknownFolders) delete entry.folderId
-  return { entries: valid, folders }
+  const index: IndexFile = {
+    entries: unknownFolders.length === 0 ? valid : valid.map(entry => {
+      if (entry.folderId === undefined || folderIds.has(entry.folderId)) return entry
+      const { folderId: _removed, ...rest } = entry
+      return rest
+    }),
+    folders,
+  }
+  indexMemo.set(root, { signature, index })
+  return structuredClone(index)
 }
 
-/** Persist the index. */
+/** Persist the index and seed the read memo with the just-written state so the
+ *  next list/append request reuses it instead of re-reading and re-parsing the
+ *  whole file. The signature comes from the written file, so any external edit
+ *  still invalidates the memo on the next read. */
 async function writeIndex(root: string, index: IndexFile): Promise<void> {
   await ensureDirs(root)
   const file = indexPath(root)
@@ -227,6 +262,14 @@ async function writeIndex(root: string, index: IndexFile): Promise<void> {
   } catch (error) {
     await fs.rm(tmp, { force: true }).catch(() => {})
     throw error
+  }
+  try {
+    const signature = await indexSignature(file)
+    if (signature === 'missing') indexMemo.delete(root)
+    else indexMemo.set(root, { signature, index: structuredClone(index) })
+  } catch {
+    // The write already succeeded; a failed stat only costs one re-read later.
+    indexMemo.delete(root)
   }
 }
 

@@ -303,6 +303,7 @@ export const TEMPLATES_API = {
   refresh: '/api/dsh-imagegen/templates/refresh',
   sample: '/api/dsh-imagegen/templates/sample',
   image: '/api/dsh-imagegen/templates/image',
+  thumbnail: '/api/dsh-imagegen/templates/thumbnail',
 } as const
 
 /** Same-origin route family for the user's saved (favorited) templates. */

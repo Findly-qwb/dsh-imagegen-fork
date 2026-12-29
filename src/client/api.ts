@@ -606,6 +606,17 @@ export class ImageGenApi {
     return (await readEnvelope<{ ok: true; samples: TemplateSample[] }>(response)).samples
   }
 
+  /** Upload one browser-generated small JPEG thumbnail for a template card. */
+  async saveTemplateThumbnail(sourceId: string, image: string, dataUrl: string): Promise<string | undefined> {
+    const response = await fetch(TEMPLATES_API.thumbnail, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: sourceId, image, dataUrl }),
+    })
+    const body = await readEnvelope<{ ok: true; url: string }>(response)
+    return body.url
+  }
+
   /** List the host-persisted template favorites. */
   async favoritesList(): Promise<TemplateFavorite[]> {
     const response = await fetch(TEMPLATE_FAVORITES_API.list, { method: 'POST' })

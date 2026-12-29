@@ -863,8 +863,21 @@ export function ImageGenPanel(props: {
   useEffect(() => {
     if (!active || subscriptionChannelsKey === '') return
     let disposed = false
+    let inFlight = false
+    const visible = (): boolean => typeof document === 'undefined' || (document.visibilityState ?? 'visible') !== 'hidden'
     const refresh = (): void => {
-      void fetch(SUBSCRIPTION_API.status, { method: 'POST', cache: 'no-store' })
+      // Polling only matters while the studio is visible; hidden tabs skip the
+      // request and catch up on the next visibilitychange.
+      if (disposed || inFlight || !visible()) return
+      inFlight = true
+      // Abort a hanging request so `inFlight` can never wedge the poll loop.
+      const controller = typeof AbortController === 'undefined' ? undefined : new AbortController()
+      const abortTimer = controller === undefined ? undefined : window.setTimeout(() => { controller.abort() }, 15_000)
+      void fetch(SUBSCRIPTION_API.status, {
+        method: 'POST',
+        cache: 'no-store',
+        ...controller === undefined ? {} : { signal: controller.signal },
+      })
         .then(async response => await response.json() as { ok?: boolean; statuses?: Record<string, { state?: string }> })
         .then(body => {
           if (disposed || body.ok !== true || body.statuses === undefined) return
@@ -878,10 +891,20 @@ export function ImageGenPanel(props: {
           })
         })
         .catch(() => { /* status is advisory; generation still reports its real error */ })
+        .finally(() => {
+          if (abortTimer !== undefined) window.clearTimeout(abortTimer)
+          inFlight = false
+        })
     }
+    const onVisibility = (): void => { if (document.visibilityState === 'visible') refresh() }
     refresh()
     const timer = window.setInterval(refresh, 30_000)
-    return () => { disposed = true; window.clearInterval(timer) }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [active, subscriptionChannelsKey])
 
   const connectedChannelIds = new Set(

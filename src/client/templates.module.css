@@ -331,6 +331,10 @@
   font-family: inherit;
   color: var(--dsw-alias-label-primary);
   transition: border-color 0.15s ease, transform 0.15s ease;
+  /* Skip layout/paint of cards scrolled out of view; auto keeps the last
+     rendered height so the grid does not jump while scrolling. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 260px;
 }
 
 .card:hover {
@@ -356,6 +360,7 @@
   .grid { grid-template-columns: repeat(auto-fill, minmax(min(120px, 100%), 1fr)); gap: 8px; }
   .thumbWrap { max-height: 120px; }
   .body { padding: 2px 12px 12px; }
+  .card { contain-intrinsic-block-size: auto 180px; }
 }
 
 .thumb {
@@ -466,6 +471,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.moreRow {
+  display: flex;
+  justify-content: center;
+  padding: 14px 0 4px;
 }
 
 /* --- footer ------------------------------------------------------------- */

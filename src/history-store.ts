@@ -155,7 +155,10 @@ async function readIndex(root: string): Promise<StoredEntry[]> {
   return entries
 }
 
-/** Persist the index. */
+/** Persist the index and seed the read memo with the just-written rows so the
+ *  next list/append request reuses them instead of re-reading and re-parsing
+ *  the whole file. The signature comes from the written file, so any external
+ *  edit still invalidates the memo on the next read. */
 async function writeIndex(root: string, entries: StoredEntry[]): Promise<void> {
   await fs.mkdir(root, { recursive: true })
   const payload: IndexFile = { entries }
@@ -168,7 +171,14 @@ async function writeIndex(root: string, entries: StoredEntry[]): Promise<void> {
     await fs.rm(tmp, { force: true }).catch(() => {})
     throw error
   }
-  indexMemo.delete(root)
+  try {
+    const signature = await indexSignature(index)
+    if (signature === 'missing') indexMemo.delete(root)
+    else indexMemo.set(root, { signature, entries })
+  } catch {
+    // The write already succeeded; a failed stat only costs one re-read later.
+    indexMemo.delete(root)
+  }
 }
 
 /** Treat only a missing categories file as empty; never replace a failed read. */
@@ -277,10 +287,16 @@ async function removeEntryFiles(root: string, entry: StoredEntry): Promise<void>
   }
 }
 
-/** Project a stored entry onto the wire shape (image URLs). */
+/** Project a stored entry onto the wire shape (image URLs). Stored entries are
+ *  treated as immutable, so the projection is memoized per object: repeated
+ *  list calls reuse the same wire rows instead of rebuilding every image URL. */
+const wireMemo = new WeakMap<StoredEntry, HistoryEntry>()
+
 function toWire(entry: StoredEntry): HistoryEntry {
+  const cached = wireMemo.get(entry)
+  if (cached !== undefined) return cached
   const refName = sanitizeRefName(entry.refName)
-  return {
+  const wire: HistoryEntry = {
     id: entry.id,
     createdAt: entry.createdAt,
     mode: entry.mode,
@@ -321,6 +337,8 @@ function toWire(entry: StoredEntry): HistoryEntry {
     ...entry.slotLabel === undefined ? {} : { slotLabel: entry.slotLabel },
     ...entry.canvas === undefined ? {} : { canvas: entry.canvas },
   }
+  wireMemo.set(entry, wire)
+  return wire
 }
 
 /**

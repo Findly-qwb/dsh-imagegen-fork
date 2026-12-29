@@ -77,3 +77,19 @@ test('repeated saves reuse the asset and metadata edits preserve folder definiti
   await clearGallery()
   assert.deepEqual(await listGalleryContents(), { entries: [], folders: second.folders })
 })
+
+test('gallery list memo follows external index edits and never leaks shared rows', async t => {
+  const gallery = await temporaryGallery(t)
+  await appendGallery(asset('one'))
+  const first = await listGalleryContents()
+  assert.equal(first.entries.length, 1)
+  // Returned rows are private copies: mutating them must not poison the cache.
+  first.entries[0].prompt = 'mutated'
+  assert.equal((await listGalleryContents()).entries[0].prompt, 'one')
+  // An external write changes the file signature, so the next read re-parses.
+  const indexPath = path.join(gallery, 'index.json')
+  const disk = JSON.parse(await readFile(indexPath, 'utf8'))
+  disk.entries[0].prompt = 'edited-on-disk'
+  await writeFile(indexPath, JSON.stringify(disk, null, 2))
+  assert.equal((await listGalleryContents()).entries[0].prompt, 'edited-on-disk')
+})

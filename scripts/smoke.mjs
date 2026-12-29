@@ -1417,6 +1417,7 @@ const history = {
   async readImage() { return undefined },
 }
 const templateImage = Buffer.from('template-image')
+const templateThumbs = new Map()
 let templateRefreshes = 0
 const templateSamples = []
 const templates = {
@@ -1453,6 +1454,15 @@ const templates = {
   },
   async readImage(sourceId, file) {
     return sourceId === 'vibeui' && file === 'case1.png' ? { data: templateImage, mime: 'image/png' } : undefined
+  },
+  async readThumb(sourceId, image) {
+    return sourceId === 'vibeui' && image === 'case1.png' ? templateThumbs.get(image) : undefined
+  },
+  async saveThumb(sourceId, image, dataUrl) {
+    if (sourceId !== 'vibeui' || image !== 'case1.png') return undefined
+    if (!dataUrl.startsWith('data:image/jpeg;base64,')) return undefined
+    templateThumbs.set(image, Buffer.from(dataUrl.slice('data:image/jpeg;base64,'.length), 'base64'))
+    return 'thumb.jpg'
   },
 }
 const favorites = {
@@ -2146,6 +2156,24 @@ await check('C6 template routes are source-scoped, refresh per source, and proxy
   assert.equal(legacy.status, 404)
   const badPool = await fetch(`http://127.0.0.1:${port}/api/dsh-imagegen/templates/image/canghe/case1.png`)
   assert.equal(badPool.status, 404)
+
+  // Card thumbnails: uploaded JPEGs are validated and served back per source+reference.
+  const thumbJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9])
+  const thumbDataUrl = `data:image/jpeg;base64,${thumbJpeg.toString('base64')}`
+  const coldThumb = await fetch(`http://127.0.0.1:${port}/api/dsh-imagegen/templates/thumbnail/vibeui/case1.png`)
+  assert.equal(coldThumb.status, 404, 'a cold thumbnail cache reports a miss')
+  const savedThumb = await post('/api/dsh-imagegen/templates/thumbnail', { source: 'vibeui', image: 'case1.png', dataUrl: thumbDataUrl })
+  assert.equal(savedThumb.body.ok, true)
+  const thumb = await fetch(`http://127.0.0.1:${port}/api/dsh-imagegen/templates/thumbnail/vibeui/case1.png`)
+  assert.equal(thumb.status, 200)
+  assert.equal(thumb.headers.get('content-type'), 'image/jpeg')
+  assert.deepEqual(Buffer.from(await thumb.arrayBuffer()), thumbJpeg)
+  const unknownThumb = await post('/api/dsh-imagegen/templates/thumbnail', { source: 'vibeui', image: 'not-in-list.png', dataUrl: thumbDataUrl })
+  assert.equal(unknownThumb.body.ok, false, 'references outside the active list are rejected')
+  const badThumbBody = await post('/api/dsh-imagegen/templates/thumbnail', { source: 'vibeui', image: 'case1.png', dataUrl: 'data:image/png;base64,AAAA' })
+  assert.equal(badThumbBody.body.ok, false, 'only JPEG thumbnails are accepted')
+  const missingThumb = await fetch(`http://127.0.0.1:${port}/api/dsh-imagegen/templates/thumbnail/vibeui/not-in-list.png`)
+  assert.equal(missingThumb.status, 404)
 })
 
 await check('C6b template favorites persist host-side and round-trip', async () => {

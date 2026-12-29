@@ -10,13 +10,14 @@
  * Picking a template hands its prompt back and closes the library.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { BookOpen, Maximize2, Minimize2 } from 'lucide-react'
 import { StudioActionButton } from './StudioActionButton.tsx'
 import { createPortal } from 'react-dom'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ImageGenApi } from './api.ts'
 import { errorMessage, tt } from './helpers.ts'
+import { useImageGenLanguageTick } from './use-language.ts'
 import { CIVITAI_PERIODS, DEFAULT_CIVITAI_PERIOD, TEMPLATE_SOURCES, TEMPLATES_API, isCivitaiPeriod, isPromptlessTemplate, type CivitaiPeriod, type TemplateCase, type TemplateFavorite, type TemplateListResult } from '../protocol.ts'
 import { DRAWER_WIDTH_KEY, readDrawerWidth, readRecentTemplates, rememberTemplate, type TemplateApplyMode, type TemplateEntry } from './template-library-state.ts'
 import css from './templates.module.css'
@@ -40,6 +41,9 @@ interface SelectedTemplate extends TemplateEntry {}
 /** Concurrent image downloads while caching the whole gallery offline. */
 const CACHE_ALL_CONCURRENCY = 4
 
+/** Cards rendered per batch; the next batch loads as the grid scrolls near the end. */
+const GRID_PAGE_SIZE = 60
+
 /** Stable favorites key of one case within a source. */
 function favoriteKeyOf(sourceId: string, item: TemplateCase): string {
   return `${sourceId}:${item.id}`
@@ -50,9 +54,89 @@ function imageUrlOf(sourceId: string, item: TemplateCase): string {
   return `${TEMPLATES_API.image}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}`
 }
 
-/** A card thumbnail that falls back to a placeholder when the proxy 404s. */
-function TemplateThumb(props: { sourceId: string; item: TemplateCase }) {
-  const [failed, setFailed] = useState(false)
+/** Same-origin URL of the cached small card thumbnail for one reference image. */
+function thumbUrlOf(sourceId: string, item: TemplateCase): string {
+  return `${TEMPLATES_API.thumbnail}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}`
+}
+
+/** References known to have no usable thumbnail cache this session. */
+const thumbUnavailable = new Set<string>()
+
+/**
+ * Generate one small JPEG thumbnail in the browser and upload it to the host
+ * cache. Serialized through a short queue so a page of cards never decodes a
+ * burst of full-size originals at once. Returns the cached URL or undefined.
+ */
+let thumbTail: Promise<void> = Promise.resolve()
+function makeTemplateThumb(api: ImageGenApi, sourceId: string, item: TemplateCase, cancelled: () => boolean): Promise<string | undefined> {
+  const task = thumbTail.then(async (): Promise<string | undefined> => {
+    if (cancelled()) return undefined
+    if (typeof api.saveTemplateThumbnail !== 'function') return undefined
+    const original = imageUrlOf(sourceId, item)
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const image = new Image()
+        image.onload = () => {
+          try {
+            const width0 = image.naturalWidth || 1
+            const height0 = image.naturalHeight || 1
+            const scale = Math.min(1, 256 / Math.max(width0, height0))
+            const canvas = document.createElement('canvas')
+            canvas.width = Math.max(1, Math.round(width0 * scale))
+            canvas.height = Math.max(1, Math.round(height0 * scale))
+            const context = canvas.getContext('2d')
+            if (context === null) { reject(new Error('canvas unavailable')); return }
+            context.drawImage(image, 0, 0, canvas.width, canvas.height)
+            const encoded = canvas.toDataURL('image/jpeg', 0.72)
+            if (!encoded.startsWith('data:image/jpeg;base64,')) { reject(new Error('thumbnail encoding failed')); return }
+            resolve(encoded)
+          } catch (error) { reject(error) }
+        }
+        image.onerror = () => reject(new Error('image decode failed'))
+        image.src = original
+      })
+      if (cancelled()) return undefined
+      const saved = await api.saveTemplateThumbnail(sourceId, item.image, dataUrl)
+      return saved
+    } catch {
+      return undefined
+    }
+  })
+  thumbTail = task.then(() => {}, () => {})
+  return task
+}
+
+/** A card thumbnail that prefers the small cached JPEG and falls back to the
+ *  original (generating + uploading the cache once when it is a miss). */
+function TemplateThumb(props: { api: ImageGenApi; sourceId: string; item: TemplateCase }) {
+  const key = `${props.sourceId}\u0000${props.item.image}`
+  const original = imageUrlOf(props.sourceId, props.item)
+  const thumb = thumbUrlOf(props.sourceId, props.item)
+  const canThumb = typeof props.api?.saveTemplateThumbnail === 'function' && !thumbUnavailable.has(key)
+  // State follows the reference key: a refreshed case list can reuse an id
+  // with a different image, so stale src/failed values must reset.
+  const [state, setState] = useState<{ key: string; src: string; failed: boolean }>(() => ({
+    key,
+    src: canThumb ? thumb : original,
+    failed: false,
+  }))
+  const src = state.key === key ? state.src : (canThumb ? thumb : original)
+  const failed = state.key === key && state.failed
+  const aliveRef = useRef(true)
+  const currentKeyRef = useRef(key)
+  const triedKeyRef = useRef('')
+  currentKeyRef.current = key
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
+  useEffect(() => {
+    // A refreshed list may swap the image behind the same card key; keep the
+    // state in sync so the new thumbnail is fetched (or the miss re-checked).
+    if (!aliveRef.current || state.key === key) return
+    const next = canThumb ? thumb : original
+    setState({ key, src: next, failed: false })
+  }, [key, state.key, canThumb, thumb, original])
   if (props.item.image === '' || failed) {
     return (
       <span className={css.thumbPlaceholder} aria-hidden="true">
@@ -63,10 +147,27 @@ function TemplateThumb(props: { sourceId: string; item: TemplateCase }) {
   return (
     <img
       className={css.thumb}
-      src={imageUrlOf(props.sourceId, props.item)}
+      src={src}
       alt={props.item.title}
       loading="lazy"
-      onError={() => { setFailed(true) }}
+      decoding="async"
+      onError={() => {
+        if (src !== original) {
+          setState({ key, src: original, failed: false })
+          if (triedKeyRef.current !== key) {
+            triedKeyRef.current = key
+            void makeTemplateThumb(props.api, props.sourceId, props.item, () => !aliveRef.current).then(url => {
+              // Unmounted or reused for another reference: do not poison the
+              // shared unavailable set with a merely cancelled task.
+              if (!aliveRef.current || currentKeyRef.current !== key) return
+              if (url === undefined) { thumbUnavailable.add(key); return }
+              setState({ key, src: `${url}?v=${Date.now()}`, failed: false })
+            })
+          }
+          return
+        }
+        setState({ key, src: original, failed: true })
+      }}
     />
   )
 }
@@ -95,6 +196,48 @@ function FavoriteStar(props: { active: boolean; title: string; onToggle: () => v
   )
 }
 
+/**
+ * One grid card. Memoized so typing in the search box or toggling a star only
+ * re-renders the cards whose props actually changed; `lang` (the locale tick)
+ * forces localized badges to follow a DSH language switch.
+ */
+const TemplateCard = memo(function TemplateCard(props: {
+  api: ImageGenApi
+  sourceId: string
+  item: TemplateCase
+  active: boolean
+  lang: number
+  onOpen: (sourceId: string, item: TemplateCase) => void
+  onToggleFavorite: (sourceId: string, item: TemplateCase) => void
+}) {
+  const { api, sourceId, item, active } = props
+  const readOnly = isPromptlessTemplate(item)
+  return <button
+    type="button"
+    className={css.card}
+    data-promptless={readOnly ? '' : undefined}
+    onClick={() => { props.onOpen(sourceId, item) }}
+  >
+    <span className={css.thumbWrap}>
+      <TemplateThumb api={api} sourceId={sourceId} item={item} />
+      {item.featured ? <span className={css.featuredBadge}>{tt('templates.featured')}</span> : null}
+      {readOnly ? <span className={css.promptlessBadge}>{tt('templates.civitai.noPrompt')}</span> : null}
+      <FavoriteStar
+        active={active}
+        title={active ? tt('templates.favoriteRemove') : tt('templates.favoriteAdd')}
+        onToggle={() => { props.onToggleFavorite(sourceId, item) }}
+      />
+    </span>
+    <span className={css.cardBody}>
+      <span className={css.cardTitle}>{item.title}</span>
+      <span className={css.cardMeta}>
+        <span className={css.cardCategory}>{item.categoryZh || item.category}</span>
+        {item.sourceLabel !== '' ? <span className={css.cardSource}>{item.sourceLabel}</span> : null}
+      </span>
+    </span>
+  </button>
+})
+
 /** Shared floating entry, positioned inside the active creation workspace. */
 export function TemplateLibraryButton(props: { onClick: () => void; expanded: boolean; placement?: 'floating' | 'toolbar' }): React.JSX.Element {
   if (props.placement === 'toolbar') return <StudioActionButton icon={<BookOpen />} data-template-library-trigger="" aria-label={tt('templates.open')} aria-haspopup="dialog" aria-expanded={props.expanded} onClick={props.onClick}>{tt('templates.shortLabel')}</StudioActionButton>
@@ -115,6 +258,8 @@ export function TemplateLibrary(props: {
   onClose: () => void
 }) {
   const { api, onUse, onClose } = props
+  // Re-render localized card badges when the DSH language changes.
+  const lang = useImageGenLanguageTick()
   const shellRef = useRef<HTMLElement>(null)
   const detailRef = useRef<HTMLElement>(null)
   const [bounds, setBounds] = useState<CSSProperties>({})
@@ -152,6 +297,12 @@ export function TemplateLibrary(props: {
    */
   const [includePromptless, setIncludePromptless] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
+  /**
+   * Cards rendered per batch. A full-source empty search holds ~2600 cases;
+   * mounting every card at once creates tens of thousands of DOM nodes, so the
+   * grid grows in batches as it scrolls near the end.
+   */
+  const [gridPage, setGridPage] = useState<{ key: string; count: number }>({ key: '', count: GRID_PAGE_SIZE })
 
   const list = lists[activeSource]
   const specialView = favoritesView || recentView
@@ -243,6 +394,9 @@ export function TemplateLibrary(props: {
     () => favorites.map(entry => ({ sourceId: entry.sourceId, item: entry.case })),
     [favorites],
   )
+  // Keep typing responsive on large lists: the input stays immediate while the
+  // (expensive) filter over every visible case runs against a deferred value.
+  const deferredQuery = useDeferredValue(query)
   const visibleItems = useMemo<TemplateEntry[]>(() => {
     if (favoritesView) return favoriteItems
     if (recentView) return recents
@@ -278,7 +432,7 @@ export function TemplateLibrary(props: {
   }, [visibleItems])
 
   const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase()
+    const needle = deferredQuery.trim().toLowerCase()
     return visibleItems.filter(({ item }) => {
       if (category !== '' && item.category !== category) return false
       if (needle === '') return true
@@ -291,7 +445,32 @@ export function TemplateLibrary(props: {
         || item.prompt.toLowerCase().includes(needle)
         || item.sourceLabel.toLowerCase().includes(needle)
     })
-  }, [visibleItems, query, category])
+  }, [visibleItems, deferredQuery, category])
+
+  // Paged grid: a full-source empty search can hold thousands of cases, so
+  // only one batch of cards is mounted at a time and more load on scroll.
+  const gridKey = `${favoritesView ? 'favorites' : recentView ? 'recent' : searchAll ? 'all' : activeSource}\u0000${category}\u0000${deferredQuery}`
+  const gridLimit = gridPage.key === gridKey ? gridPage.count : GRID_PAGE_SIZE
+  const pagedFiltered = favoritesView ? filtered : filtered.slice(0, gridLimit)
+  const hasMoreCards = !favoritesView && gridLimit < filtered.length
+  const loadMoreCards = useCallback((): void => {
+    setGridPage(current => {
+      const count = current.key === gridKey ? current.count : GRID_PAGE_SIZE
+      if (count >= filtered.length) return current
+      return { key: gridKey, count: Math.min(filtered.length, count + GRID_PAGE_SIZE) }
+    })
+  }, [filtered.length, gridKey])
+  const bodyRef = useRef<HTMLDivElement>(null)
+  // A new source/filter/search starts at the top of the list.
+  useEffect(() => {
+    if (bodyRef.current !== null) bodyRef.current.scrollTop = 0
+  }, [gridKey])
+  const onBodyScroll = (): void => {
+    if (!hasMoreCards) return
+    const element = bodyRef.current
+    if (element === null) return
+    if (element.scrollHeight - element.scrollTop - element.clientHeight <= 480) loadMoreCards()
+  }
 
   // Isolate the drawer from the canvas shortcuts; Escape returns from details first.
   useEffect(() => {
@@ -366,7 +545,7 @@ export function TemplateLibrary(props: {
   // Every response replaces the whole list. Queue clicks behind the initial
   // read and toggle from the last confirmed state, not a stale render.
   /** Star / unstar one template, preserving its owning source. */
-  const toggleFavorite = (sourceId: string, item: TemplateCase): void => {
+  const toggleFavorite = useCallback((sourceId: string, item: TemplateCase): void => {
     const key = favoriteKeyOf(sourceId, item)
     setFavoriteError(null)
     favoriteQueue.current = favoriteQueue.current.then(async current => {
@@ -381,7 +560,13 @@ export function TemplateLibrary(props: {
         return current
       }
     })
-  }
+  }, [api])
+
+  /** Open one card's detail view (stable so memoized cards skip re-renders). */
+  const openCard = useCallback((sourceId: string, item: TemplateCase): void => {
+    setSelected({ sourceId, item })
+    setCopied(false)
+  }, [])
 
   /** Mirror every reference image of the active source through the host cache. */
   const cacheAllImages = async (): Promise<void> => {
@@ -427,33 +612,16 @@ export function TemplateLibrary(props: {
 
   const renderCard = ({ sourceId, item }: TemplateEntry): React.JSX.Element => {
     const key = favoriteKeyOf(sourceId, item)
-    const active = favKeys.has(key)
-    const readOnly = isPromptlessTemplate(item)
-    return <button
+    return <TemplateCard
       key={key}
-      type="button"
-      className={css.card}
-      data-promptless={readOnly ? '' : undefined}
-      onClick={() => { setSelected({ sourceId, item }); setCopied(false) }}
-    >
-      <span className={css.thumbWrap}>
-        <TemplateThumb sourceId={sourceId} item={item} />
-        {item.featured ? <span className={css.featuredBadge}>{tt('templates.featured')}</span> : null}
-        {readOnly ? <span className={css.promptlessBadge}>{tt('templates.civitai.noPrompt')}</span> : null}
-        <FavoriteStar
-          active={active}
-          title={active ? tt('templates.favoriteRemove') : tt('templates.favoriteAdd')}
-          onToggle={() => { toggleFavorite(sourceId, item) }}
-        />
-      </span>
-      <span className={css.cardBody}>
-        <span className={css.cardTitle}>{item.title}</span>
-        <span className={css.cardMeta}>
-          <span className={css.cardCategory}>{item.categoryZh || item.category}</span>
-          {item.sourceLabel !== '' ? <span className={css.cardSource}>{item.sourceLabel}</span> : null}
-        </span>
-      </span>
-    </button>
+      api={api}
+      sourceId={sourceId}
+      item={item}
+      active={favKeys.has(key)}
+      lang={lang}
+      onOpen={openCard}
+      onToggleFavorite={toggleFavorite}
+    />
   }
 
   const applySelected = (mode: TemplateApplyMode = 'replace'): void => {
@@ -617,7 +785,7 @@ export function TemplateLibrary(props: {
         {notice !== null ? <div className={css.notice} role="status">{notice}</div> : null}
         {selected === null && favoriteError !== null ? <div className={css.partialError} role="alert">{favoriteError}</div> : null}
 
-        <div className={css.body}>
+        <div className={css.body} ref={bodyRef} onScroll={onBodyScroll}>
           {loading && visibleItems.length === 0 ? (
             <div className={css.state} role="status">
               <span className={css.spinner} />
@@ -635,12 +803,12 @@ export function TemplateLibrary(props: {
           ) : null}
 
           {specialView && filtered.length === 0 ? (
-            <div className={css.state}>{tt(query.trim() !== '' || category !== '' ? 'templates.empty' : recentView ? 'templates.recentsEmpty' : 'templates.favoritesEmpty')}</div>
+            <div className={css.state}>{tt(deferredQuery.trim() !== '' || category !== '' ? 'templates.empty' : recentView ? 'templates.recentsEmpty' : 'templates.favoritesEmpty')}</div>
           ) : null}
 
           {!specialView && !loading && loadError === null && filtered.length === 0 ? (
             <div className={css.state} data-civitai-empty={civitaiNotPulled ? '' : undefined}>
-              {civitaiNotPulled && !searchAll && query.trim() === '' && category === '' ? (
+              {civitaiNotPulled && !searchAll && deferredQuery.trim() === '' && category === '' ? (
                 <>
                   <span>{tt('templates.civitai.empty')}</span>
                   <Button variant="outline" size="sm" disabled={refreshing} onClick={() => { void refresh() }}>
@@ -670,7 +838,16 @@ export function TemplateLibrary(props: {
           ) : null}
 
           {!favoritesView && filtered.length > 0 ? (
-            <div className={css.grid}>{filtered.map(renderCard)}</div>
+            <>
+              <div className={css.grid}>{pagedFiltered.map(renderCard)}</div>
+              {hasMoreCards ? (
+                <div className={css.moreRow}>
+                  <Button variant="outline" size="sm" onClick={loadMoreCards}>
+                    {tt('templates.loadMore', { count: filtered.length - pagedFiltered.length })}
+                  </Button>
+                </div>
+              ) : null}
+            </>
           ) : null}
         </div>
 
