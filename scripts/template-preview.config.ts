@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import configs from '../tsdown.config.ts'
-const primitiveCss = fileURLToPath(new URL('../node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/Button.module.css', import.meta.url))
+const primitiveCss = fileURLToPath(new URL('../node_modules/@deepseek-ai/dsh-client-ui-primitives/src/client/Button.module.css', import.meta.url))
 export default {
   ...configs[1],
   name: 'template-preview',

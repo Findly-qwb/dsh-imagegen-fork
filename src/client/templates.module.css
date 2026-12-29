@@ -19,6 +19,9 @@
   align-items: center;
   justify-content: flex-end;
   padding: 0;
+  /* Container for the detail overlay: its layout must follow the drawer area
+     width, not the window width (chat column open leaves a narrow work area). */
+  container-type: inline-size;
   background: var(--dsw-alias-bg-mask-1);
   color: var(--dsw-alias-label-primary);
   font-family: var(--dsw-font-family);
@@ -27,6 +30,10 @@
 
 .shell {
   position: relative;
+  /* Inner layout follows the drawer's own width (container query) instead of
+     the viewport: with the chat column open the work area can be ~300px wide
+     while the viewport is still desktop-sized. */
+  container-type: inline-size;
   min-width: min(620px, 100%);
   display: flex;
   flex-direction: column;
@@ -336,7 +343,19 @@
   display: block;
   width: 100%;
   aspect-ratio: 4 / 3;
+  /* Cap the preview height so a single-column narrow drawer never renders one
+     oversized image; the image keeps its aspect ratio via object-fit: cover. */
+  max-height: 200px;
   background: var(--dsw-alias-bg-layer-2);
+}
+
+/* Narrow drawers (chat column open, ~300-560px): two small columns keep the
+   cards from turning into one oversized image. Declared after the base rules
+   so the same-specificity overrides win. */
+@container (max-width: 560px) {
+  .grid { grid-template-columns: repeat(auto-fill, minmax(min(120px, 100%), 1fr)); gap: 8px; }
+  .thumbWrap { max-height: 120px; }
+  .body { padding: 2px 12px 12px; }
 }
 
 .thumb {
@@ -590,12 +609,16 @@
   border-top: 1px solid var(--dsw-alias-border-l1);
 }
 
-/* Narrow shells: stack the detail pane. */
-@media (max-width: 760px) {
+/* Narrow shells: stack the detail pane. The overlay is a sibling of .shell
+   (it covers the whole drawer area), so it is the query container here. */
+@container (max-width: 760px) {
   .detail {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(0, 3fr) minmax(0, 4fr);
+    height: 100%;
   }
+  .detailOverlay { padding: 12px; }
+  .detailActions { gap: 6px; }
 }
 
 /* Floating entry stays in the reserved right rail: only the compact icon
@@ -672,9 +695,6 @@
   .toolbar, .viewTabs { padding-left: 12px; padding-right: 12px; }
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .favStar { opacity: 1; }
-  .detailOverlay { padding: 12px; }
-  .detail { height: 100%; }
-  .detailActions { gap: 6px; }
   .footer { flex-wrap: wrap; padding: 8px 12px; }
   .floatingEntry { right: 8px; }
 }
