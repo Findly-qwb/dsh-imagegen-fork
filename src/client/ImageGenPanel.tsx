@@ -698,7 +698,12 @@ type GalleryFilter = string
 type ComparisonSession = { taskIds: string[]; prompt: string; comparisonId: string }
 type HistoryGroupKind = 'thread' | 'comparison' | 'project' | 'single'
 type HistoryGroup = { key: string; kind: HistoryGroupKind; entries: HistoryEntry[]; models: string[]; allEntries?: HistoryEntry[] }
+/** History cards render in two columns; rows per page follow the list's measured height. */
+const HISTORY_COLUMNS = 2
+/** Fallback page size when the list height cannot be measured (jsdom / hidden sidebar). */
 const HISTORY_PAGE_SIZE = 10
+/** Never show fewer rows than the fallback page even on a short panel. */
+const HISTORY_MIN_ROWS = Math.ceil(HISTORY_PAGE_SIZE / HISTORY_COLUMNS)
 const HISTORY_DRAG_MIME = 'application/x-dsh-imagegen-history'
 /** One nesting step; the reference asset manager uses 16px per level. */
 const HISTORY_CATEGORY_STEP = 16
@@ -1202,11 +1207,42 @@ export function ImageGenPanel(props: {
   const [historyDraggingKey, setHistoryDraggingKey] = useState<string | null>(null)
   const [historyDropCategory, setHistoryDropCategory] = useState<string | null>(null)
   const [historyPage, setHistoryPage] = useState(1)
+  /** Rows of history cards that fit in the list's measured height (0 = unmeasured → fallback). */
+  const [historyRowsPerPage, setHistoryRowsPerPage] = useState(0)
   const [historySelectMode, setHistorySelectMode] = useState(false)
   const [selectedHistoryGroups, setSelectedHistoryGroups] = useState<Set<string>>(new Set())
   const [expandedHistoryGroups, setExpandedHistoryGroups] = useState<Set<string>>(new Set())
   const seededHistoryExpansion = useRef<Set<string>>(new Set())
   const historyListRef = useRef<HTMLDivElement>(null)
+  // Size the history page to the list's real height so tall / full-screen
+  // sidebars show more than the fixed fallback 10 cards instead of leaving a
+  // large empty band above the pagination footer. Falls back to 10 whenever
+  // the layout cannot be measured (jsdom / hidden sidebar / 0 height).
+  useEffect(() => {
+    const list = historyListRef.current
+    if (list === null) return
+    if (typeof ResizeObserver !== 'function') return
+    const measure = (): void => {
+      const listHeight = list.clientHeight
+      if (listHeight <= 0) return
+      const firstCard = list.querySelector<HTMLElement>('[data-history-group]')
+      const cardHeight = firstCard === null ? 0 : firstCard.getBoundingClientRect().height
+      if (cardHeight <= 0) return
+      const style = window.getComputedStyle(list)
+      const rowGap = parseFloat(style.rowGap) || 0
+      const paddingTop = parseFloat(style.paddingTop) || 0
+      const paddingBottom = parseFloat(style.paddingBottom) || 0
+      const categories = list.querySelector<HTMLElement>('[data-history-categories]')
+      const categoriesHeight = categories === null ? 0 : categories.getBoundingClientRect().height + rowGap
+      const usable = listHeight - paddingTop - paddingBottom - categoriesHeight
+      const rows = Math.max(1, Math.floor((usable + rowGap) / (cardHeight + rowGap)))
+      setHistoryRowsPerPage(previous => previous === rows ? previous : rows)
+    }
+    measure()
+    const observer = new ResizeObserver(() => { measure() })
+    observer.observe(list)
+    return () => { observer.disconnect() }
+  }, [historyReady, historyReadError, historyCategoryFilter, showFolders, historyPage, historyQuery])
   const categoryPositions = useRef(new Map<HTMLElement, number>())
   const captureCategoryPositions = (event: ReactMouseEvent<HTMLElement>): void => {
     if (!(event.target instanceof Element) || !event.target.closest('[data-history-category-caret], [data-history-category], [data-history-category-all], [data-history-category-uncategorized]')) return
@@ -1603,10 +1639,17 @@ export function ImageGenPanel(props: {
     ? filteredHistory
     : historyCategoryFilter === null || historyCategoryFilter === HISTORY_UNCATEGORIZED ? unfiledGroups : []
   const pagedHistory = selectedHistoryTaskGroups
-  const historyPageCount = Math.max(1, Math.ceil(pagedHistory.length / HISTORY_PAGE_SIZE))
+  // Rows that fit in the visible history list: full-screen/tall panels show
+  // more cards per page so the column is filled instead of leaving a large
+  // empty band above the fixed pagination footer. Measured from the real DOM
+  // (list height + one card's height incl. row gap); unmeasurable layouts
+  // (0 height: jsdom / pre-layout) keep the fixed 10-per-page fallback.
+  const historyRowCount = Math.max(HISTORY_MIN_ROWS, historyRowsPerPage)
+  const historyPageSize = historyRowCount * HISTORY_COLUMNS
+  const historyPageCount = Math.max(1, Math.ceil(pagedHistory.length / historyPageSize))
   const visibleHistoryPage = Math.min(historyPage, historyPageCount)
-  const historyPageStart = (visibleHistoryPage - 1) * HISTORY_PAGE_SIZE
-  const pageGroups = pagedHistory.slice(historyPageStart, historyPageStart + HISTORY_PAGE_SIZE)
+  const historyPageStart = (visibleHistoryPage - 1) * historyPageSize
+  const pageGroups = pagedHistory.slice(historyPageStart, historyPageStart + historyPageSize)
   const outsideGroups = pageGroups
   const visibleHistoryGroups = !browsingFolders ? outsideGroups : visibleHistoryCategories.flatMap(({ category, expanded }) =>
     expanded ? folderSourceGroups.get(category.id) ?? [] : []).concat(outsideGroups)
@@ -1710,7 +1753,7 @@ export function ImageGenPanel(props: {
       return
     }
     const index = pagedHistory.findIndex(candidate => candidate.key === group.key)
-    if (index >= 0) goToHistoryPage(Math.floor(index / HISTORY_PAGE_SIZE) + 1)
+    if (index >= 0) goToHistoryPage(Math.floor(index / historyPageSize) + 1)
     if (selected.comparisonId === undefined || selected.comparisonId !== studioRunsRef.current[generationMode]?.id) {
       void viewHistoryGroup(group.key.startsWith('thread:') ? { key: selected.id, kind: 'single', entries: [selected], models: [selected.model] } : group)
     }
@@ -2501,7 +2544,7 @@ export function ImageGenPanel(props: {
     const entry = group.entries[0]
     if (entry === undefined) return
     const groupIndex = pagedHistory.findIndex(candidate => candidate.key === group.key)
-    if (groupIndex >= 0) goToHistoryPage(Math.floor(groupIndex / HISTORY_PAGE_SIZE) + 1)
+    if (groupIndex >= 0) goToHistoryPage(Math.floor(groupIndex / historyPageSize) + 1)
     const requestId = beginResultNavigation(entry.mode)
     pendingHistoryRestores.current.delete(entry.mode)
     // Product sets rebuild their grouped results canvas instead of the
