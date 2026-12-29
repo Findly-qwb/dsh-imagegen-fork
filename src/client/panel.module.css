@@ -3407,7 +3407,7 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
 
 .loraChipRemove:hover { color: var(--dsw-alias-brand-primary); }
 
-.loraSelect, .loraCustomInput, .loraWeightInput, .loraAddButton {
+.loraCustomInput, .loraWeightInput, .loraAddButton {
   min-height: 28px;
   box-sizing: border-box;
   border: 1px solid var(--dsw-alias-border-l1);
@@ -3418,71 +3418,11 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
   font-size: 11px;
 }
 
-.loraSelect { flex: 1 1 140px; min-width: 0; padding: 0 6px; }
 .loraCustomInput { flex: 1 1 140px; min-width: 0; padding: 0 8px; }
 .loraWeightInput { width: 56px; padding: 0 6px; }
 .loraAddButton { padding: 0 10px; cursor: pointer; color: var(--dsw-alias-label-secondary); }
 .loraAddButton:hover:not(:disabled) { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
 .loraAddButton:disabled { opacity: .45; cursor: default; }
-
-.loraInfoCard, .loraPreviewCard {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 8px;
-  background: var(--dsw-alias-bg-layer-1);
-  font-size: 11px;
-}
-
-.loraInfoHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  color: var(--dsw-alias-label-primary);
-}
-
-.loraInfoMeta {
-  color: var(--dsw-alias-label-tertiary);
-  overflow-wrap: anywhere;
-}
-
-.loraInfoDesc {
-  margin: 0;
-  line-height: 1.45;
-  color: var(--dsw-alias-label-secondary);
-  overflow-wrap: anywhere;
-}
-
-.loraInfoLink {
-  color: var(--dsw-alias-brand-primary);
-  text-decoration: none;
-}
-
-.loraInfoLink:hover { text-decoration: underline; }
-
-.loraPreviewRow {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.loraPreviewCard img {
-  display: block;
-  width: 100%;
-  max-height: 260px;
-  object-fit: contain;
-  border-radius: 6px;
-  background: var(--dsw-alias-bg-layer-2);
-}
-
-.loraPreviewActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
 
 .loraGalleryBackdrop {
   position: fixed;
@@ -3625,7 +3565,6 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
   position: relative;
   display: block;
   width: 100%;
-  height: auto;
   flex: none;
   aspect-ratio: 1 / 1;
   background: var(--dsw-alias-bg-layer-2);
@@ -3633,6 +3572,8 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
 }
 
 .loraGalleryThumb img {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;

@@ -34,6 +34,11 @@ export const MODELSCOPE_LORA_WEIGHT_SUM = 1
 /** Repository ids valid for ModelScope: owner/repo with safe path chars. */
 const LORA_ID_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 
+/** Whether a string is a syntactically valid ModelScope `owner/repo` LoRA id. */
+export function isValidModelScopeLoraId(id: string): boolean {
+  return LORA_ID_PATTERN.test(id.trim())
+}
+
 /** Which ModelScope site a channel URL points to ('ai' | 'cn' | undefined). */
 export function modelScopeSiteOf(apiUrl: string): 'ai' | 'cn' | undefined {
   if (!isModelScopeInference(apiUrl)) return undefined

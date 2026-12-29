@@ -747,11 +747,8 @@ export interface ReversePromptResult {
 }
 
 /** Loopback prompt-reverse endpoint (mirrors the deck's standalone route). */
-/** Same-origin routes for ModelScope LoRA info and cached preview samples. */
+/** Same-origin routes for the ModelScope LoRA catalog and its cover proxy. */
 export const LORA_PREVIEW_API = {
-  info: '/api/dsh-imagegen/lora/info',
-  get: '/api/dsh-imagegen/lora/preview/get',
-  run: '/api/dsh-imagegen/lora/preview/run',
   catalog: '/api/dsh-imagegen/lora/catalog',
   cover: '/api/dsh-imagegen/lora/cover',
 } as const

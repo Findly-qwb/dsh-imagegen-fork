@@ -18,12 +18,10 @@ import type { SubscriptionManager } from './subscription/manager.ts'
 import { pickImageMetadata } from './image-metadata.ts'
 import { imageDimensions } from './image-dimensions.ts'
 import { ImageShareError, MAX_SHARE_IMAGE_BYTES, SHARE_PROBE_IMAGE, uploadSharedImage } from './image-share.ts'
-import { SHARE_API, LORA_PREVIEW_API, isModelScopeInference } from './protocol.ts'
-import { fetchModelScopeLoraInfo } from './modelscope-lora-info.ts'
+import { SHARE_API, LORA_PREVIEW_API } from './protocol.ts'
 import { fetchModelScopeCatalog, searchModelScopeCatalog } from './modelscope-lora-catalog.ts'
 import { modelScopeLoraBaseOf, normalizeModelScopeLoras } from './modelscope-loras.ts'
-import { readCachedCover, saveCachedCover } from './cover-cache.ts'
-import { loraPreviewKey, previewDataUrl, readLoraPreview, saveLoraPreview, type LoraPreview } from './lora-preview-store.ts'
+import { isAllowedCoverUrl, readCachedCover, saveCachedCover } from './cover-cache.ts'
 import { isLoopbackRequest, remoteSettingsMutationAllowed, requestAccessRejection, type RemoteAccess, type RemoteAccessConnection } from './remote-access.ts'
 import type { UpstreamConfig } from './engine.ts'
 import { PromptConfigError, enhancePrompt, listImageModels, listPromptModels, polishPrompt, type PromptEndpoint, type PromptEndpointOverride } from './prompt-enhancer.ts'
@@ -2475,11 +2473,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           writeJson(res, 400, { error: 'bad request' })
           return
         }
-        const host = parsed.hostname.toLowerCase()
-        const allowed = (host === 'resources.modelscope.cn' || host === 'resources.modelscope.ai')
-          && parsed.protocol === 'https:'
-          && parsed.pathname.startsWith('/cover-images/')
-        if (!allowed) {
+        if (!isAllowedCoverUrl(url)) {
           writeJson(res, 400, { error: 'bad request' })
           return
         }
@@ -2487,18 +2481,50 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           // Gallery cards are ~180px wide; ModelScope's OSS-backed CDN accepts
           // `x-oss-process=image/resize,w_360`, cutting originals (1–4 MB) to
           // ~230–310 KB. Cache is keyed by the exact upstream URL requested.
-          const variant = target.searchParams.get('w') ?? ''
-          const resized = parsed.toString() + (variant === '' ? '?x-oss-process=image/resize,w_360' : `?x-oss-process=image/resize,w_${encodeURIComponent(variant)}`)
-          const cacheKey = resized
+          // `w` is client-supplied: clamp to a sane range so it can never
+          // build an arbitrary OSS process expression.
+          const rawWidth = Number(target.searchParams.get('w') ?? '')
+          const width = Number.isFinite(rawWidth) && rawWidth >= 16 && rawWidth <= 2048 ? Math.round(rawWidth) : 360
+          const resized = new URL(parsed.toString())
+          resized.searchParams.set('x-oss-process', `image/resize,w_${width}`)
+          const cacheKey = resized.toString()
           const cached = await readCachedCover(cacheKey)
           if (cached !== undefined) {
             res.writeHead(200, { 'content-type': cached.mime, 'content-length': cached.bytes.length, 'cache-control': 'private, max-age=604800, immutable' })
             res.end(cached.bytes)
             return
           }
-          const upstream = await fetch(resized, { signal: AbortSignal.timeout(20_000) })
+          // Follow at most a few redirects, and only to another allowed
+          // ModelScope cover URL (never to an arbitrary host).
+          let upstream: Response | undefined
+          let current: URL = resized
+          for (let hop = 0; hop < 3; hop += 1) {
+            const response = await fetch(current, { signal: AbortSignal.timeout(20_000), redirect: 'manual' })
+            if (response.status >= 300 && response.status < 400) {
+              const location = response.headers.get('location') ?? ''
+              let next: URL | undefined
+              try { next = new URL(location, current) } catch { next = undefined }
+              if (next === undefined || !isAllowedCoverUrl(next.toString())) {
+                writeJson(res, 502, { error: 'upstream redirect rejected' })
+                return
+              }
+              current = next
+              continue
+            }
+            upstream = response
+            break
+          }
+          if (upstream === undefined) {
+            writeJson(res, 502, { error: 'too many redirects' })
+            return
+          }
           if (!upstream.ok) {
             writeJson(res, 502, { error: `upstream HTTP ${upstream.status}` })
+            return
+          }
+          const declared = Number(upstream.headers.get('content-length') ?? '')
+          if (Number.isFinite(declared) && declared > 10 * 1024 * 1024) {
+            writeJson(res, 502, { error: 'unsupported cover image' })
             return
           }
           const mime = (upstream.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
@@ -2522,7 +2548,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         }
       },
     },
-    // --------------------------------- ModelScope LoRA info & preview sample
+    // --------------------------------- ModelScope LoRA dynamic catalog
     {
       kind: 'exact',
       path: LORA_PREVIEW_API.catalog,
@@ -2547,102 +2573,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           writeJson(res, 200, { ok: true, items })
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'lora-catalog-failed', message: messageOf(error) })
-        }
-      },
-    },
-    {
-      kind: 'exact',
-      path: LORA_PREVIEW_API.info,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const channelId = typeof body?.channelId === 'string' ? body.channelId : ''
-        const id = typeof body?.id === 'string' ? body.id.trim().slice(0, 200) : ''
-        const view = channelViewOf()
-        const channel = view.channels.find(candidate => candidate.id === channelId)
-        const apiUrl = channel?.apiUrl ?? ''
-        const info = await fetchModelScopeLoraInfo(apiUrl, id)
-        if (info === undefined) {
-          writeJson(res, 200, { ok: false, code: 'lora-info-unavailable', message: '无法从 ModelScope 获取该 LoRA 的信息' })
-          return
-        }
-        writeJson(res, 200, { ok: true, info })
-      },
-    },
-    {
-      kind: 'exact',
-      path: LORA_PREVIEW_API.get,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const channelId = typeof body?.channelId === 'string' ? body.channelId.slice(0, 200) : ''
-        const upstream = typeof body?.upstream === 'string' ? body.upstream.slice(0, 300) : ''
-        const prompt = typeof body?.prompt === 'string' ? body.prompt : ''
-        const loras = normalizeModelScopeLoras(body?.loras)
-        if (loras.length === 0 || upstream === '' || prompt.length > 2000) {
-          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'loras and upstream are required' })
-          return
-        }
-        const key = loraPreviewKey(channelId, upstream, loras, prompt)
-        const preview = await readLoraPreview(key)
-        writeJson(res, 200, { ok: true, preview: preview ?? null })
-      },
-    },
-    {
-      kind: 'exact',
-      path: LORA_PREVIEW_API.run,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const channelId = typeof body?.channelId === 'string' ? body.channelId.slice(0, 200) : ''
-        const upstream = typeof body?.upstream === 'string' ? body.upstream.slice(0, 300) : ''
-        const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : ''
-        const loras = normalizeModelScopeLoras(body?.loras)
-        if (loras.length === 0 || upstream === '' || prompt === '' || prompt.length > 2000) {
-          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'loras, upstream and prompt are required' })
-          return
-        }
-        const force = body?.force === true
-        const key = loraPreviewKey(channelId, upstream, loras, prompt)
-        const cached = force ? undefined : await readLoraPreview(key)
-        if (cached !== undefined) {
-          writeJson(res, 200, { ok: true, preview: cached, cached: true })
-          return
-        }
-        const view = channelViewOf()
-        const channel = view.channels.find(candidate => candidate.id === channelId)
-        if (channel === undefined || !isModelScopeInference(channel.apiUrl)) {
-          writeJson(res, 200, { ok: false, code: 'lora-preview-channel', message: '试效果仅支持 ModelScope 渠道' })
-          return
-        }
-        const alias = channel.models.find(model => model.id.trim() === upstream)?.alias
-        if (alias === undefined) {
-          writeJson(res, 200, { ok: false, code: 'lora-preview-model', message: '当前渠道未配置该上游模型' })
-          return
-        }
-        try {
-          const result = await runtime.generateWithoutHistory({
-            mode: 'text',
-            model: alias,
-            channelId: channel.id,
-            prompt,
-            size: '1:1',
-            quality: '1k',
-            detail: '',
-            n: 1,
-            loras,
-          })
-          const image = result.images[0]
-          const dataUrl = image === undefined ? undefined : previewDataUrl(image.b64)
-          if (dataUrl === undefined) {
-            writeJson(res, 200, { ok: false, code: 'lora-preview-empty', message: '上游没有返回图片' })
-            return
-          }
-          const preview: LoraPreview = { dataUrl, loras: loras.map(item => item.id), prompt, createdAt: Date.now() }
-          await saveLoraPreview(key, preview)
-          writeJson(res, 200, { ok: true, preview, cached: false })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'lora-preview-failed', message: messageOf(error) })
         }
       },
     },

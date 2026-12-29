@@ -17,7 +17,7 @@ function makeRawItem(id, label, stars, downloads, cover = 'DEFAULT', triggerWord
         downloadedCount: downloads,
         stableDiffusionSubVersion: 'QWEN_IMAGE_2_1',
       },
-      versions: [{ coverImages: coverUrl === undefined ? [] : [{ url: coverUrl, csiStatus: 'NORMAL' }] }],
+      versions: [{ coverImages: coverUrl === undefined ? [] : [{ url: coverUrl, csiJobStatus: 'APPROVED' }] }],
     },
     AigcAttributes: JSON.stringify({ SubVisionFoundation: 'QWEN_IMAGE_2_1' }),
     TriggerWords: triggerWords,
@@ -166,7 +166,7 @@ test('gallery rows expose coverUrl and triggerWords and exclude coverless or mod
     },
     totalCount: 4,
   }
-  catalog.pages[1][2].MuseInfo.versions[0].coverImages[0].csiStatus = 'AUDITING'
+  catalog.pages[1][2].MuseInfo.versions[0].coverImages[0].csiJobStatus = 'AUDITING'
   const originalFetch = globalThis.fetch
   globalThis.fetch = createFetchMock(catalog, [])
   try {

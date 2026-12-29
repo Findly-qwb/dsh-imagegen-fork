@@ -66,24 +66,6 @@ export class ImageGenApi {
     return body.items
   }
 
-  /** Public ModelScope model-card details for one LoRA (no API key sent). */
-  async loraInfo(channelId: string, id: string): Promise<import('../modelscope-lora-info.ts').ModelScopeLoraInfo | undefined> {
-    const response = await fetch(LORA_PREVIEW_API.info, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ channelId, id }) })
-    const body = await readEnvelope<{ ok: true; info: import('../modelscope-lora-info.ts').ModelScopeLoraInfo | undefined }>(response)
-    return body.info
-  }
-
-  /** Read a cached LoRA preview sample, if one was generated before. */
-  async loraPreviewGet(payload: { channelId: string, upstream: string, loras: Array<{ id: string, weight: number }>, prompt: string }): Promise<import('../lora-preview-store.ts').LoraPreview | null> {
-    const response = await fetch(LORA_PREVIEW_API.get, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
-    return (await readEnvelope<{ ok: true; preview: import('../lora-preview-store.ts').LoraPreview | null }>(response)).preview
-  }
-
-  /** Generate (or return cached) LoRA preview sample through the host runtime. */
-  async loraPreviewRun(payload: { channelId: string, upstream: string, loras: Array<{ id: string, weight: number }>, prompt: string }, force = false): Promise<{ preview: import('../lora-preview-store.ts').LoraPreview, cached: boolean }> {
-    const response = await fetch(LORA_PREVIEW_API.run, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...payload, force }) })
-    return readEnvelope<{ ok: true; preview: import('../lora-preview-store.ts').LoraPreview, cached: boolean }>(response)
-  }
   async pptRun(request: Omit<PptRunRequest, 'language'>): Promise<CanvasSkillTask> {
     const response = await fetch(CANVAS_SKILL_API.pptRun, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...request, language: activeImageGenLanguage() }) })
     return (await readEnvelope<{ ok: true; task: CanvasSkillTask }>(response)).task

@@ -25,7 +25,8 @@ const memory = new Map<string, CachedCover>()
 let memoryBytes = 0
 const MEMORY_LIMIT = 48 * 1024 * 1024
 
-function isAllowedCoverUrl(raw: string): boolean {
+/** Whether a URL points at a ModelScope cover image on an allowed host. */
+export function isAllowedCoverUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw)
     const host = parsed.hostname.toLowerCase()
@@ -108,26 +109,39 @@ export async function readCachedCover(url: string): Promise<CachedCover | undefi
   }
 }
 
+/**
+ * Serialize meta.json mutations. Many covers download at once when the gallery
+ * opens; without a queue each save would read-modify-write the same meta and
+ * the last writer would drop entries written by the others (leaving orphan
+ * `.bin` files that are never evicted).
+ */
+let metaChain: Promise<void> = Promise.resolve()
+
 /** Persist one validated cover for future gallery opens. */
 export async function saveCachedCover(url: string, mime: string, bytes: Buffer): Promise<void> {
   if (!isAllowedCoverUrl(url) || bytes.length === 0 || bytes.length > MAX_ENTRY_BYTES) return
   const key = keyOf(url)
   putMemory(key, { mime, bytes })
-  try {
-    const dir = coversDir()
-    await fs.mkdir(dir, { recursive: true })
-    const meta = await evictToBudget(key, bytes.length)
-    const target = path.join(dir, `${key}.bin`)
-    const temp = `${target}.${process.pid}.${Date.now()}.tmp`
-    await fs.writeFile(temp, bytes)
-    await fs.rename(temp, target)
-    meta[key] = { mime, size: bytes.length, at: Date.now() }
-    const metaTemp = `${metaFile()}.${process.pid}.${Date.now()}.tmp`
-    await fs.writeFile(metaTemp, JSON.stringify(meta), 'utf8')
-    await fs.rename(metaTemp, metaFile())
-  } catch {
-    // Cache failures are non-fatal: the image still streams to the browser.
-  }
+  const run = metaChain.then(async () => {
+    try {
+      const dir = coversDir()
+      await fs.mkdir(dir, { recursive: true })
+      const meta = await evictToBudget(key, bytes.length)
+      const target = path.join(dir, `${key}.bin`)
+      const temp = `${target}.${process.pid}.${Date.now()}.tmp`
+      await fs.writeFile(temp, bytes)
+      await fs.rename(temp, target)
+      meta[key] = { mime, size: bytes.length, at: Date.now() }
+      const metaTemp = `${metaFile()}.${process.pid}.${Date.now()}.tmp`
+      await fs.writeFile(metaTemp, JSON.stringify(meta), 'utf8')
+      await fs.rename(metaTemp, metaFile())
+    } catch {
+      // Cache failures are non-fatal: the image still streams to the browser.
+    }
+  })
+  // Keep the chain alive even if one save rejects.
+  metaChain = run.catch(() => {})
+  return run
 }
 
 /** Test helper: drop in-memory state only (disk cache remains). */

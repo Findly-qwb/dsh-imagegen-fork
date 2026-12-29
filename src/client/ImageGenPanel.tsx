@@ -71,6 +71,7 @@ import {
 import { isModelScopeRun } from '../model-size.ts'
 import {
   MODELSCOPE_LORA_MAX_COUNT,
+  isValidModelScopeLoraId,
   modelScopeLoraBaseOf,
   normalizeModelScopeLoraItems,
   normalizeModelScopeLoras,
@@ -978,6 +979,8 @@ export function ImageGenPanel(props: {
   const [modelScopeLoras, setModelScopeLoras] = useState<Record<string, ModelScopeLora[]>>(initialSettings.modelScopeLoras ?? {})
   /** Weight applied to LoRAs added from the gallery. */
   const [loraDraftWeight, setLoraDraftWeight] = useState('1')
+  /** Free-text `owner/repo` entry for LoRAs the gallery does not surface. */
+  const [loraCustomId, setLoraCustomId] = useState('')
   /** Dynamically discovered LoRA catalog for the current active upstream model,
    *  together with the target key it was fetched for. Rendering only trusts it
    *  while the key still matches the current target, so a channel/model switch
@@ -3250,6 +3253,17 @@ export function ImageGenPanel(props: {
     const adjusted = next.length > 1 ? rebalanceLoras(next) : next
     updateLoras(adjusted)
   }
+  /** Free-text `owner/repo` id: covers LoRAs the gallery search does not surface. */
+  const loraCustomIdValid = isValidModelScopeLoraId(loraCustomId)
+  const loraCustomWeight = (() => {
+    const numeric = Number(loraDraftWeight)
+    return Number.isFinite(numeric) && numeric > 0 && numeric <= 1 ? Math.round(numeric * 1000) / 1000 : 1
+  })()
+  const addCustomLora = (): void => {
+    if (!loraCustomIdValid) return
+    addLora(loraCustomId.trim(), loraCustomWeight)
+    setLoraCustomId('')
+  }
   const openCompareDrawer = (): void => {
     setCompareDrawerOpen(true)
     if (!compareEnabled) {
@@ -4476,6 +4490,27 @@ export function ImageGenPanel(props: {
                       onChange={event => setLoraDraftWeight(event.target.value)}
                     />
                   </div>
+                  <div className={css.loraAddRow}>
+                    <input
+                      className={css.loraCustomInput}
+                      value={loraCustomId}
+                      placeholder={tt('lora.customPlaceholder')}
+                      aria-label={tt('lora.customId')}
+                      onChange={event => setLoraCustomId(event.target.value)}
+                      onKeyDown={event => {
+                        if (event.key !== 'Enter') return
+                        event.preventDefault()
+                        addCustomLora()
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={css.loraAddButton}
+                      disabled={!loraCustomIdValid || activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT}
+                      title={tt('lora.customHint')}
+                      onClick={addCustomLora}
+                    >{tt('lora.add')}</button>
+                  </div>
                   <span className={css.paramHint} role={!lorasSumValid ? 'alert' : undefined}>
                     {tt(!lorasSumValid ? 'lora.sumInvalid' : 'lora.hint', {
                       count: MODELSCOPE_LORA_MAX_COUNT,
@@ -5278,6 +5313,17 @@ export function ImageGenPanel(props: {
                 aria-label={tt('lora.searchLabel')}
                 onChange={event => setLoraCatalogQuery(event.target.value)}
               />
+              <input
+                type="number"
+                className={css.loraWeightInput}
+                min={0.001}
+                max={1}
+                step={0.1}
+                value={loraDraftWeight}
+                aria-label={tt('lora.weightLabel')}
+                title={tt('lora.weightLabel')}
+                onChange={event => setLoraDraftWeight(event.target.value)}
+              />
               <span className={css.paramHint}>{tt('lora.galleryHint')}</span>
             </div>
             <div className={css.loraGalleryGrid} aria-busy={loraCatalogBusy}>
@@ -5297,30 +5343,29 @@ export function ImageGenPanel(props: {
                     data-selected={selected ? '' : undefined}
                     data-disabled={!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT ? '' : undefined}
                     className={css.loraGalleryCard}
-                    style={{ display: 'flex', flexDirection: 'column', height: 'auto', minHeight: '220px', maxHeight: 'none', overflow: 'hidden' }}
+                    style={{ display: 'flex', flexDirection: 'column', height: 'auto', maxHeight: 'none', overflow: 'hidden' }}
                     onClick={() => {
                       if (!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT) return
                       if (selected) updateLoras(rebalanceLoras(activeLoras.filter(entry => entry.id !== item.id)))
-                      else addLora(item.id, Number(loraDraftWeight) > 0 && Number(loraDraftWeight) <= 1 ? Number(loraDraftWeight) : 1)
+                      else addLora(item.id, loraCustomWeight)
                     }}
                     onKeyDown={event => {
                       if (event.key !== 'Enter' && event.key !== ' ') return
                       event.preventDefault()
                       if (!selected && activeLoras.length >= MODELSCOPE_LORA_MAX_COUNT) return
                       if (selected) updateLoras(rebalanceLoras(activeLoras.filter(entry => entry.id !== item.id)))
-                      else addLora(item.id, Number(loraDraftWeight) > 0 && Number(loraDraftWeight) <= 1 ? Number(loraDraftWeight) : 1)
+                      else addLora(item.id, loraCustomWeight)
                     }}
                   >
                     <div
                       className={css.loraGalleryThumb}
-                      style={{ height: '170px', width: '100%', minHeight: '170px', maxHeight: '170px', backgroundColor: '#1f2329' }}
+                      style={{ backgroundColor: '#1f2329' }}
                     >
                       <img
-                        src={modelScopeCoverProxyUrl(item.coverUrl)}
+                        src={modelScopeCoverProxyUrl(item.coverUrl, 360)}
                         alt={item.label}
                         loading="lazy"
                         decoding="async"
-                        style={{ height: '170px', width: '100%', objectFit: 'cover', display: 'block' }}
                       />
                       <span className={css.loraGalleryBadge}>LoRA</span>
                       {selected ? <span className={css.loraGallerySelected}>✓</span> : null}

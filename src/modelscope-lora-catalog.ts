@@ -25,10 +25,7 @@
  * Framework-free: shares the site/base helpers from `modelscope-loras.ts`.
  */
 
-import { modelScopeSiteOf, modelScopeLoraBaseOf } from './modelscope-loras.ts'
-
-/** Directory variant families returned by each base checkpoint. */
-export type ModelScopeCatalogBase = 'krea2' | 'qwen21' | 'zimage' | 'minimax-h3' | 'moss'
+import { modelScopeSiteOf, modelScopeLoraBaseOf, type ModelScopeLoraBase } from './modelscope-loras.ts'
 
 export interface ModelScopeCatalogLora {
   /** Canonical `owner/repo` model id from the model card. */
@@ -40,7 +37,7 @@ export interface ModelScopeCatalogLora {
   /** Download count on the model card. */
   downloads: number
   /** Detected base checkpoint family. */
-  base: ModelScopeCatalogBase | undefined
+  base: ModelScopeLoraBase | undefined
   /** Which ModelScope site this catalog row came from. */
   site: 'ai' | 'cn'
   /** Cover / sample image URL served by ModelScope's own CDN, when published. */
@@ -50,8 +47,10 @@ export interface ModelScopeCatalogLora {
 }
 
 /** Same-origin proxy URL for a ModelScope cover image (browser CDN access may be blocked). */
-export function modelScopeCoverProxyUrl(coverUrl: string | undefined): string | undefined {
-  return coverUrl === undefined ? undefined : `/api/dsh-imagegen/lora/cover?url=${encodeURIComponent(coverUrl)}`
+export function modelScopeCoverProxyUrl(coverUrl: string | undefined, width?: number): string | undefined {
+  if (coverUrl === undefined) return undefined
+  const base = `/api/dsh-imagegen/lora/cover?url=${encodeURIComponent(coverUrl)}`
+  return width === undefined ? base : `${base}&w=${encodeURIComponent(String(width))}`
 }
 
 const LORA_ID_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
@@ -84,7 +83,7 @@ export function modelScopeCatalogUrl(apiUrl: string): string | undefined {
 }
 
 /** API-inference base value for one base family. */
-function baseCatalogValue(base: ModelScopeCatalogBase): string {
+function baseCatalogValue(base: ModelScopeLoraBase): string {
   switch (base) {
     case 'krea2': return 'KREA_2_TURBO'
     case 'qwen21': return 'QWEN_IMAGE_2_1'
@@ -140,7 +139,7 @@ interface ParseCatalogAttributes {
 }
 
 /** Extract canonical id, label and stats from one raw catalog row. */
-function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: ModelScopeCatalogBase | undefined): ModelScopeCatalogLora | undefined {
+function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: ModelScopeLoraBase | undefined): ModelScopeCatalogLora | undefined {
   if (!item || typeof item !== 'object') return undefined
   const record = item as Record<string, unknown>
   const museInfo = record.MuseInfo
@@ -168,8 +167,10 @@ function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: Model
     : typeof record.Name === 'string' ? record.Name : id
   const stars = typeof model.favoriteCount === 'number' ? model.favoriteCount : 0
   const downloads = typeof model.downloadedCount === 'number' ? model.downloadedCount : 0
-  // Official AIGC gallery uses MuseInfo.versions[0].coverImages[0].url;
-  // pending/rejected cover moderation is represented by csiStatus.
+  // Official AIGC gallery uses MuseInfo.versions[0].coverImages[0].url.
+  // Moderation status lives on `csiJobStatus` (real API field; `csiStatus` is
+  // kept as a fallback for older fixtures) — AUDITING/REJECTED covers are
+  // skipped so the gallery never shows unapproved images.
   const versions = museInfo && typeof museInfo === 'object' && Array.isArray((museInfo as Record<string, unknown>).versions)
     ? (museInfo as Record<string, unknown>).versions as unknown[]
     : []
@@ -181,7 +182,8 @@ function parseCatalogItem(item: unknown, site: 'ai' | 'cn', preferredBase: Model
     for (const cover of covers) {
       if (!cover || typeof cover !== 'object') continue
       const entry = cover as Record<string, unknown>
-      const status = typeof entry.csiStatus === 'string' ? entry.csiStatus : ''
+      const status = typeof entry.csiJobStatus === 'string' ? entry.csiJobStatus
+        : typeof entry.csiStatus === 'string' ? entry.csiStatus : ''
       if (status === 'AUDITING' || status === 'REJECTED') continue
       const url = typeof entry.url === 'string' && /^https?:\/\//.test(entry.url) ? entry.url : ''
       if (url !== '' && !/\.(?:mp4|webm)(?:\?|$)/i.test(url)) { coverUrl = url; break }
@@ -207,7 +209,7 @@ function sortCatalog(items: ModelScopeCatalogLora[]): ModelScopeCatalogLora[] {
 /** Fetch and merge a bounded number of directory pages for one base model.
  *  The gallery only shows entries with a published cover image, matching the
  *  official AIGC image-generation picker. */
-async function fetchCatalogPages(apiUrl: string, base: ModelScopeCatalogBase, pageCount: number, pageSize: number, name: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
+async function fetchCatalogPages(apiUrl: string, base: ModelScopeLoraBase, pageCount: number, pageSize: number, name: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
   const site = modelScopeSiteOf(apiUrl) ?? 'cn'
   const baseValue = baseCatalogValue(base)
   const merged = new Map<string, ModelScopeCatalogLora>()
@@ -228,7 +230,7 @@ async function fetchCatalogPages(apiUrl: string, base: ModelScopeCatalogBase, pa
  * site's own directory, sorted by popularity. Each ModelScope site is queried
  * on its own host, so `.cn` and `.ai` never bleed into each other.
  */
-export async function fetchModelScopeCatalog(apiUrl: string, base: ModelScopeCatalogBase, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
+export async function fetchModelScopeCatalog(apiUrl: string, base: ModelScopeLoraBase, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
   const site = modelScopeSiteOf(apiUrl)
   if (site === undefined) return []
   const endpoint = `${modelScopeCatalogBaseUrl(site)}/api/v1/dolphin/models`
@@ -256,11 +258,33 @@ export async function fetchModelScopeCatalog(apiUrl: string, base: ModelScopeCat
 /**
  * Search the site's LoRA directory by name for a base model. Uses ModelScope's
  * own `Name` filter so the long tail of a 5,000+ LoRA base stays reachable.
+ * Results are cached briefly (same 15-minute TTL as the top list) so repeated
+ * keystrokes and reopening the gallery do not re-hit the host route.
  */
-export async function searchModelScopeCatalog(apiUrl: string, base: ModelScopeCatalogBase, query: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
+export async function searchModelScopeCatalog(apiUrl: string, base: ModelScopeLoraBase, query: string, signal?: AbortSignal): Promise<readonly ModelScopeCatalogLora[]> {
   const trimmed = query.trim()
   if (trimmed === '' || modelScopeSiteOf(apiUrl) === undefined) return []
-  return fetchCatalogPages(apiUrl, base, 1, SEARCH_PAGE_SIZE, trimmed.slice(0, 60), signal)
+  const site = modelScopeSiteOf(apiUrl)!
+  const endpoint = `${modelScopeCatalogBaseUrl(site)}/api/v1/dolphin/models`
+  const key = `${endpoint}\u0000${base}\u0000search\u0000${trimmed.toLowerCase()}`
+  const now = Date.now()
+  const cached = cache.get(key)
+  if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return cached.items
+  const existing = pending.get(key)
+  if (existing !== undefined) return existing
+  const promise = (async () => {
+    try {
+      const items = await fetchCatalogPages(apiUrl, base, 1, SEARCH_PAGE_SIZE, trimmed.slice(0, 60), signal)
+      cache.set(key, { at: now, items })
+      return items
+    } catch (error) {
+      if (error && (error as Error).name === 'AbortError') return []
+      throw error
+    }
+  })()
+  pending.set(key, promise)
+  void promise.finally(() => pending.delete(key))
+  return promise
 }
 
 /** Clear the in-memory catalog cache (tests and manual refresh). */
