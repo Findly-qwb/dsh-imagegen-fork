@@ -15,7 +15,7 @@ import { pickImageMetadata } from './image-metadata.ts'
 import path from 'node:path'
 import { HISTORY_API, HISTORY_CATEGORY_MAX_DEPTH, type GeneratedImage, type GenerateMode, type HistoryCategory, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
 import { sanitizeRefName } from './ref-name.ts'
-import { clearThumbnails, readThumbnail, removeThumbnail, thumbnailFileOf, writeThumbnail } from './image-thumbnails.ts'
+import { clearThumbnails, readThumbnail, removeThumbnail, thumbnailFileOf, THUMBNAIL_EDGE, writeThumbnail } from './image-thumbnails.ts'
 import { notifyImageSaved } from './storage-sync.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
@@ -312,7 +312,7 @@ function toWire(entry: StoredEntry): HistoryEntry {
       return {
         url: `/api/dsh-imagegen/history/image/${image.file}`,
         mime: image.mime,
-        ...thumb === undefined ? {} : { thumbUrl: `${HISTORY_API.thumbnail}/${thumb}` },
+        ...thumb === undefined ? {} : { thumbUrl: `${HISTORY_API.thumbnail}/${thumb}?v=${THUMBNAIL_EDGE}` },
         ...image.revisedPrompt === undefined ? {} : { revisedPrompt: image.revisedPrompt },
         ...image.durationMs === undefined ? {} : { durationMs: image.durationMs },
         ...pickImageMetadata(image),

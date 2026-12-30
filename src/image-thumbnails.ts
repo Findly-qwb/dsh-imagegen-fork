@@ -12,17 +12,32 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 
-export const THUMBNAIL_MAX_BYTES = 128 * 1024
+/** Largest thumbnail the browser may upload; large enough for 512px JPEGs. */
+export const THUMBNAIL_MAX_BYTES = 256 * 1024
 export const THUMBNAIL_MIME = 'image/jpeg'
+/**
+ * Edge length of the browser-generated list thumbnails (history sidebar and
+ * gallery cards). It is baked into the cached file name, so bumping it
+ * invalidates every older (smaller, blurrier) thumbnail at once. Must match
+ * the browser's thumbnail generator in ImageGenPanel.tsx.
+ */
+export const THUMBNAIL_EDGE = 512
 
 /** Exact file-name shape written by the history and gallery stores. */
 const STORED_IMAGE_FILE = /^[a-zA-Z0-9][a-zA-Z0-9-]*-[0-9]+\.(png|jpg|jpeg|webp|gif)$/
-const THUMBNAIL_FILE = /^[a-zA-Z0-9][a-zA-Z0-9-]*-[0-9]+\.jpg$/
+/** Versioned thumbnail names, plus the legacy unversioned ones (still servable). */
+const THUMBNAIL_FILE = /^[a-zA-Z0-9][a-zA-Z0-9-]*-[0-9]+(?:-e[0-9]+)?\.jpg$/
 
 function thumbsDir(root: string): string { return path.join(root, 'thumbs') }
 
 /** Map an original image file name onto its cached JPEG thumbnail name. */
 export function thumbnailFileOf(file: string): string | undefined {
+  if (!STORED_IMAGE_FILE.test(file)) return undefined
+  return `${file.slice(0, file.lastIndexOf('.'))}-e${THUMBNAIL_EDGE}.jpg`
+}
+
+/** Legacy (unversioned) thumbnail name, kept readable for old caches. */
+function legacyThumbnailFileOf(file: string): string | undefined {
   if (!STORED_IMAGE_FILE.test(file)) return undefined
   return `${file.slice(0, file.lastIndexOf('.'))}.jpg`
 }
@@ -69,9 +84,10 @@ export async function readThumbnail(root: string, file: string): Promise<Buffer 
 
 /** Remove one entry image's cached thumbnail (best effort). */
 export async function removeThumbnail(root: string, file: string): Promise<void> {
-  const thumb = thumbnailFileOf(file)
-  if (thumb === undefined) return
-  await fs.rm(path.join(thumbsDir(root), thumb), { force: true }).catch(() => {})
+  const names = [thumbnailFileOf(file), legacyThumbnailFileOf(file)]
+  for (const name of names) {
+    if (name !== undefined) await fs.rm(path.join(thumbsDir(root), name), { force: true }).catch(() => {})
+  }
 }
 
 /** Remove every cached thumbnail (used when the owning store is cleared). */

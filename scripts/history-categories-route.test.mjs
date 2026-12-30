@@ -101,7 +101,7 @@ test('thumbnail cache routes serve uploaded JPEGs and refName stays bounded', as
   const dataUrl = `data:image/jpeg;base64,${jpeg.toString('base64')}`
   const saved = await invoke(save, { file: 'route-entry-0.png', dataUrl })
   assert.equal(saved.body.ok, true)
-  assert.equal(saved.body.url, '/api/dsh-imagegen/history/thumb/route-entry-0.jpg')
+  assert.equal(saved.body.url, '/api/dsh-imagegen/history/thumb/route-entry-0-e512.jpg')
 
   const req = Object.assign(Readable.from([]), {
     headers: { host: 'localhost:3000' }, socket: { remoteAddress: '127.0.0.1' }, method: 'GET', url: saved.body.url,
@@ -129,5 +129,5 @@ test('thumbnail cache routes serve uploaded JPEGs and refName stays bounded', as
   } })
   const row = (await invoke(list, {})).body.entries.find(entry => entry.id === 'route-refname')
   assert.ok(row.refName.length <= 1024)
-  assert.ok(row.images[0].thumbUrl.endsWith('/history/thumb/route-refname-0.jpg'))
+  assert.ok(row.images[0].thumbUrl.endsWith('/history/thumb/route-refname-0-e512.jpg?v=512'))
 })

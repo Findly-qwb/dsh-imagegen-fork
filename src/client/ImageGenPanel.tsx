@@ -402,6 +402,9 @@ async function historyImagesToGenerated(refs: HistoryImageRef[]): Promise<Genera
  * it on the host. List views never have to keep decoded 8K originals in
  * browser memory after the first visit.
  */
+/** Edge and quality of the list thumbnails; must match THUMBNAIL_EDGE on the host. */
+const THUMBNAIL_EDGE = 512
+const THUMBNAIL_QUALITY = 0.82
 // Serialize cold-cache decodes so a page of 8K images never starts all at once.
 let thumbnailTail: Promise<void> = Promise.resolve()
 const thumbnailInflight = new Map<string, Promise<string | undefined>>()
@@ -422,14 +425,14 @@ async function makeCachedThumb(api: ImageGenApi, kind: 'history' | 'gallery', re
           try {
             const width0 = image.naturalWidth || 1
             const height0 = image.naturalHeight || 1
-            const scale = Math.min(1, 256 / Math.max(width0, height0))
+            const scale = Math.min(1, THUMBNAIL_EDGE / Math.max(width0, height0))
             const canvas = document.createElement('canvas')
             canvas.width = Math.max(1, Math.round(width0 * scale))
             canvas.height = Math.max(1, Math.round(height0 * scale))
             const context = canvas.getContext('2d')
             if (context === null) { reject(new Error('canvas unavailable')); return }
             context.drawImage(image, 0, 0, canvas.width, canvas.height)
-            const encoded = canvas.toDataURL('image/jpeg', 0.72)
+            const encoded = canvas.toDataURL('image/jpeg', THUMBNAIL_QUALITY)
             if (!encoded.startsWith('data:image/jpeg;base64,')) { reject(new Error('thumbnail encoding failed')); return }
             resolve(encoded)
           } catch (error) { reject(error) }
