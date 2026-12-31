@@ -451,6 +451,41 @@ async function makeCachedThumb(api: ImageGenApi, kind: 'history' | 'gallery', re
   try { return await task } finally { thumbnailInflight.delete(key) }
 }
 
+/** Reference image of the active template card. Prefers the cached thumbnail,
+ *  falls back to the original once when the thumbnail cache is cold (or fails
+ *  to load), and shows a muted placeholder when the original is unavailable.
+ *  State owns the fallback: mutating img.src in onError is undone by the next
+ *  React render, which would pin the card on the 404 thumbnail URL forever. */
+function TemplateReferenceImage(props: { sourceId: string; image: string; alt: string }): React.JSX.Element {
+  const thumb = templateThumbUrl(props.sourceId, { image: props.image })
+  const original = `${TEMPLATES_API.image}/${encodeURIComponent(props.sourceId)}/${encodeURIComponent(props.image)}`
+  const [src, setSrc] = useState(thumb)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    setSrc(thumb)
+    setFailed(false)
+  }, [thumb])
+  if (failed) {
+    return (
+      <span className={css.templateRefPlaceholder} aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></svg>
+      </span>
+    )
+  }
+  return (
+    <img
+      className={css.templateRefImage}
+      src={src}
+      alt={props.alt}
+      decoding="async"
+      onError={() => {
+        if (src !== original) { setSrc(original); return }
+        setFailed(true)
+      }}
+    />
+  )
+}
+
 /** List thumbnail that reads the cached JPEG and backfills it on a cold cache. */
 function CachedThumb(props: {
   api: ImageGenApi
@@ -4555,19 +4590,11 @@ export function ImageGenPanel(props: {
                   </button>
                 </div>
                 <div className={css.templateRefBody}>
-                  <img
-                    className={css.templateRefImage}
-                    src={templateThumbUrl(templateReference.sourceId, templateReference)}
+                  <TemplateReferenceImage
+                    key={`${templateReference.sourceId}\u0000${templateReference.image}`}
+                    sourceId={templateReference.sourceId}
+                    image={templateReference.image}
                     alt={templateReference.title}
-                    decoding="async"
-                    onError={event => {
-                      const img = event.currentTarget
-                      // Fall back to the original once when the thumbnail cache misses.
-                      if (img.dataset.fallback === undefined) {
-                        img.dataset.fallback = '1'
-                        img.src = `${TEMPLATES_API.image}/${encodeURIComponent(templateReference.sourceId)}/${encodeURIComponent(templateReference.image)}`
-                      }
-                    }}
                   />
                   <div className={css.templateRefInfo}>
                     <strong className={css.templateRefName} title={templateReference.title}>{templateReference.title}</strong>

@@ -3291,6 +3291,16 @@ html[data-dsh-imagegen-chat-collapsed] [data-dsh-imagegen-chat-resizer] {
   background: var(--dsw-alias-bg-layer-1);
 }
 
+.templateRefPlaceholder {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 140px;
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-dimmed);
+}
+
 .templateRefInfo {
   display: flex;
   flex-direction: column;

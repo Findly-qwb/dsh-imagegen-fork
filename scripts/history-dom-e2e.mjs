@@ -67,6 +67,14 @@ try {
   assert.match(refImg.getAttribute('src'), /^\/api\/dsh-imagegen\/templates\/thumbnail\/vibeui\/case444\.jpg\?v=/)
   refImg.dispatchEvent(new page.window.Event('error'))
   await page.waitFor(() => /^\/api\/dsh-imagegen\/templates\/image\/vibeui\/case444\.jpg$/.test(referenceCard().querySelector('img').getAttribute('src')), 'missing thumbnail falls back to the original image route')
+  // A re-render after the fallback must not snap the image back to the
+  // missing thumbnail (the bug that showed a broken icon in the card).
+  const promptBox = page.document.querySelector('textarea')
+  const setTextarea = Object.getOwnPropertyDescriptor(page.window.HTMLTextAreaElement.prototype, 'value').set
+  setTextarea.call(promptBox, 'templated prompt rerender')
+  promptBox.dispatchEvent(new page.window.Event('input', { bubbles: true }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.match(referenceCard().querySelector('img').getAttribute('src'), /^\/api\/dsh-imagegen\/templates\/image\/vibeui\/case444\.jpg$/, 'fallback survives a React re-render')
   // Closing the card and reopening the same templated record restores it again.
   page.click(referenceCard().querySelector('[data-template-reference-close]'))
   page.click(page.history('text-a'))
