@@ -5177,9 +5177,11 @@ export function ImageGenPanel(props: {
           {!liveBoardCurrent && isGeneration && !historyLoading && !generating && !error && images.length === 0 ? (
             <InspirationGallery
               api={api}
-              onUse={(text) => {
+              onUse={(text, sample) => {
                 setPrompt(text)
-                setTemplateReference(null)
+                // Show the sampled case's reference image so the generated
+                // result can be compared with the inspiration tile.
+                setTemplateReference(templateOriginOf({ sourceId: sample.sourceId, item: sample.case }))
                 setError(null)
               }}
             />

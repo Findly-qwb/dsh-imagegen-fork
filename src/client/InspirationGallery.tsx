@@ -39,8 +39,8 @@ function SampleThumb(props: { sample: TemplateSample }) {
 /** The random-case wall shown while the canvas has no results. */
 export function InspirationGallery(props: {
   api: ImageGenApi
-  /** Hand the picked prompt back to the studio form. */
-  onUse: (prompt: string) => void
+  /** Hand the picked prompt (and its source case) back to the studio form. */
+  onUse: (prompt: string, sample: TemplateSample) => void
 }) {
   const { api, onUse } = props
   const [samples, setSamples] = useState<TemplateSample[] | null>(null)
@@ -89,7 +89,7 @@ export function InspirationGallery(props: {
                 type="button"
                 className={css.tile}
                 title={tt('inspiration.useHint')}
-                onClick={() => { onUse(sample.case.prompt) }}
+                onClick={() => { onUse(sample.case.prompt, sample) }}
               >
                 <SampleThumb sample={sample} />
               </button>

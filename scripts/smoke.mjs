@@ -4980,7 +4980,7 @@ await check('E1 client apply mounts the sidebar entry and studio (jsdom)', async
           ok: true,
           samples: [{
             sourceId: 'vibeui',
-            case: { id: 1, title: 'Template poster', prompt: 'A reusable template prompt', category: 'Posters & Typography', categoryZh: '海报与排版', styles: [], scenes: [], sourceLabel: '@author', sourceUrl: '', githubUrl: '', image: '', featured: false },
+            case: { id: 1, title: 'Template poster', prompt: 'A reusable template prompt', category: 'Posters & Typography', categoryZh: '海报与排版', styles: [], scenes: [], sourceLabel: '@author', sourceUrl: '', githubUrl: '', image: 'case1.png', featured: false },
           }],
         }),
       }
@@ -5665,6 +5665,15 @@ await check('E1 client apply mounts the sidebar entry and studio (jsdom)', async
     inspirationTile.click()
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(jsdomDocument.querySelector('textarea')?.value, 'A reusable template prompt', 'inspiration tile filled the prompt')
+    // The sampled case is a template too: its reference card appears between
+    // the prompt and the parameters, and can still be closed independently.
+    const inspirationReference = jsdomDocument.querySelector('[data-template-reference]')
+    assert.ok(inspirationReference !== null, 'inspiration tile shows its template reference card')
+    assert.match(inspirationReference.textContent ?? '', /Template poster/)
+    assert.match(inspirationReference.querySelector('img').getAttribute('src') ?? '', /\/api\/dsh-imagegen\/templates\/thumbnail\/vibeui\/case1\.png\?v=/)
+    inspirationReference.querySelector('[data-template-reference-close]').dispatchEvent(new jsdomWindow.MouseEvent('click', { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(jsdomDocument.querySelector('[data-template-reference]'), null, 'closing the inspiration reference keeps the prompt')
 
     // Template-library regression: choose a card, use its prompt, and verify
     // the text editor receives it while the modal closes.
