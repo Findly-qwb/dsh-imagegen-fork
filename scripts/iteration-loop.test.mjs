@@ -210,3 +210,44 @@ test('history thumbnails cache small JPEGs and are cleaned up with their entries
     assert.equal(await readHistoryThumb('root-0-e512.jpg'), undefined)
   } finally { setImageDataRoot(undefined); await rm(root, { recursive: true, force: true }) }
 })
+
+test('history entries persist the prompt-template origin snapshot and reject malformed ones', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'dsh-history-template-'))
+  setImageDataRoot(root)
+  const template = { sourceId: 'vibeui', id: '444', title: '迪斯科镜面 3D App 图标', image: 'case444.jpg', category: 'Posters', categoryZh: '海报与排版', sourceLabel: '@vista8' }
+  try {
+    await appendHistory({ ...entry, id: 'tpl', template })
+    await appendHistory({ ...entry, id: 'plain' })
+    const listed = await listHistory()
+    assert.deepEqual(listed.find(item => item.id === 'tpl').template, template, 'template origin round-trips to the wire')
+    assert.equal(listed.find(item => item.id === 'plain').template, undefined, 'non-template entries carry no template')
+    const onDisk = JSON.parse(await readFile(path.join(root, 'index.json'), 'utf8'))
+    assert.deepEqual(onDisk.entries.find(item => item.id === 'tpl').template, template, 'template origin is written to the index file')
+
+    // Unknown sources and malformed shapes are dropped rather than persisted.
+    const invalid = await Promise.all([
+      appendHistory({ ...entry, id: 'bad-source', template: { ...template, sourceId: 'nope' } }),
+      appendHistory({ ...entry, id: 'bad-id', template: { ...template, id: '' } }),
+      appendHistory({ ...entry, id: 'bad-id-space', template: { ...template, id: '   ' } }),
+      appendHistory({ ...entry, id: 'bad-title', template: { ...template, title: '  ' } }),
+      appendHistory({ ...entry, id: 'bad-image', template: { ...template, image: 'javascript:alert(1)' } }),
+      appendHistory({ ...entry, id: 'bad-shape', template: 'text' }),
+    ])
+    for (const id of ['bad-source', 'bad-id', 'bad-id-space', 'bad-title', 'bad-image', 'bad-shape']) {
+      assert.equal(invalid.flat().find(item => item.id === id).template, undefined, `${id} is stored without a template`)
+    }
+
+    // Legacy indexes (no template field anywhere) still load.
+    await writeFile(path.join(root, 'index.json'), JSON.stringify({ entries: [{ ...onDisk.entries.find(item => item.id === 'plain'), id: 'legacy-only' }] }))
+    assert.equal((await listHistory())[0].id, 'legacy-only')
+
+    // A malformed template written by an older/external tool never hides the
+    // rest of the history: the entry stays listed and only its origin is dropped.
+    const corrupted = { ...onDisk.entries.find(item => item.id === 'plain'), id: 'corrupt-template', template: { sourceId: 'nope', id: 'x', title: 'bad' } }
+    await writeFile(path.join(root, 'index.json'), JSON.stringify({ entries: [corrupted] }))
+    const tolerant = await listHistory()
+    assert.equal(tolerant.length, 1, 'an invalid template snapshot does not invalidate the index')
+    assert.equal(tolerant[0].id, 'corrupt-template')
+    assert.equal(tolerant[0].template, undefined, 'the invalid template snapshot is dropped on projection')
+  } finally { setImageDataRoot(undefined); await rm(root, { recursive: true, force: true }) }
+})

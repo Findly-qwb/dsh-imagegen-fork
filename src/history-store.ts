@@ -13,7 +13,7 @@ import { EDIT_REFERENCE_MAX_BYTES, EDIT_REFERENCE_TOTAL_BYTES, MAX_EDIT_REFERENC
 import { randomUUID } from 'node:crypto'
 import { pickImageMetadata } from './image-metadata.ts'
 import path from 'node:path'
-import { HISTORY_API, HISTORY_CATEGORY_MAX_DEPTH, type GeneratedImage, type GenerateMode, type HistoryCategory, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
+import { HISTORY_API, HISTORY_CATEGORY_MAX_DEPTH, normalizeTemplateOrigin, type GeneratedImage, type GenerateMode, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type TemplateOrigin } from './protocol.ts'
 import { sanitizeRefName } from './ref-name.ts'
 import { clearThumbnails, readThumbnail, removeThumbnail, thumbnailFileOf, THUMBNAIL_EDGE, writeThumbnail } from './image-thumbnails.ts'
 import { notifyImageSaved } from './storage-sync.ts'
@@ -77,6 +77,8 @@ interface StoredEntry {
   slotKey?: string
   slotLabel?: string
   canvas?: HistoryEntryInput['canvas']
+  /** Prompt-template origin snapshot; absent for non-template generations. */
+  template?: TemplateOrigin
   tags?: string[]
 }
 
@@ -336,6 +338,12 @@ function toWire(entry: StoredEntry): HistoryEntry {
     ...entry.slotKey === undefined ? {} : { slotKey: entry.slotKey },
     ...entry.slotLabel === undefined ? {} : { slotLabel: entry.slotLabel },
     ...entry.canvas === undefined ? {} : { canvas: entry.canvas },
+    // Malformed or unknown template snapshots are dropped on projection rather
+    // than invalidating the whole history index.
+    ...(() => {
+      const template = normalizeTemplateOrigin(entry.template)
+      return template === undefined ? {} : { template }
+    })(),
   }
   wireMemo.set(entry, wire)
   return wire
@@ -554,6 +562,10 @@ export async function appendHistory(input: HistoryEntryInput): Promise<HistoryEn
       ...input.slotKey === undefined ? {} : { slotKey: input.slotKey },
       ...input.slotLabel === undefined ? {} : { slotLabel: input.slotLabel },
       ...input.canvas === undefined ? {} : { canvas: input.canvas },
+      ...(() => {
+        const template = normalizeTemplateOrigin(input.template)
+        return template === undefined ? {} : { template }
+      })(),
     }
     const merged = [entry, ...previous]
     try {

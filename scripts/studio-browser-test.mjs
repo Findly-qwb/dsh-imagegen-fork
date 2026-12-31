@@ -17,6 +17,7 @@ function png(width, height) {
   return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))])
 }
 const bytes = png(640, 480), b64 = bytes.toString('base64'), tasks = [], requests = [], assets = new Map([['source.png', bytes]])
+const templateCase = { id: 't1', title: 'Template fixture', prompt: 'Template prompt text', category: 'Product', categoryZh: '产品与电商', styles: [], scenes: [], sourceLabel: '@author', sourceUrl: '', githubUrl: '', image: 'case-fixture.png', featured: false }
 let terminalCap = 100
 let canvas = { version: 2, id: 'canvas-one', title: 'Mask test', revision: 1, viewport: { x: 0, y: 0, k: 1 }, background: 'blank', nodes: [{ id: 'source', type: 'image', title: 'Source', x: 80, y: 70, width: 240, height: 180, metadata: { status: 'success', asset: { assetId: 'source.png', url: '/asset/source.png', mime: 'image/png', width: 640, height: 480, bytes: bytes.length, origin: 'upload' } } }], connections: [] }
 const json = (res, value, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
@@ -41,6 +42,10 @@ const server = createServer(async (req, res) => {
   if (path.endsWith('/tasks/list')) return json(res, { ok: true, tasks: tasks.slice(0, terminalCap).map(({ result, ...task }) => ({ ...task, request: { ...task.request, image: undefined, images: undefined, mask: undefined }, resultAvailable: !!result })) })
   if (path.endsWith('/tasks/get')) { const task = tasks.find(t => t.id === body.id); return json(res, task ? { ok: true, task } : { ok: false, code: 'not-found', message: 'Task no longer exists' }) }
   if (path.endsWith('/history/list') || path.endsWith('/gallery/list')) return json(res, { ok: true, entries: [] })
+  if (path.endsWith('/templates/list')) return json(res, { ok: true, sourceId: 'vibeui', cases: [templateCase], total: 1, origin: 'bundled', repository: 'fixture', fetchedAt: '' })
+  if (path.endsWith('/templates/favorites/list')) return json(res, { ok: true, favorites: [] })
+  if (path.includes('/templates/thumbnail/')) { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(bytes) }
+  if (path.includes('/templates/image/')) { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(bytes) }
   if (path.endsWith('/templates/sample')) return json(res, { ok: true, samples: [] })
   if (path.endsWith('/update/check')) return json(res, { ok: true, update: { currentVersion: '1.17.0', latestVersion: '1.17.0', updateAvailable: false } })
   if (path.endsWith('/canvas/list')) return json(res, { ok: true, projects: [{ id: canvas.id, title: canvas.title, revision: canvas.revision, updatedAt: Date.now(), nodeCount: canvas.nodes.length }] })
@@ -66,7 +71,37 @@ try {
   const board = () => page.locator('[data-studio-run]'), slots = () => board().locator('[data-studio-slot]')
   const prompt = () => page.locator('textarea').first()
   const waitFor = async (fn, message) => { for (let i = 0; i < 120; i++) { if (await fn()) return; await page.waitForTimeout(100) } assert.fail(message) }
+  // Applying a template shows its reference image between the prompt and the
+  // parameters; clearing or closing hides it without touching the prompt copy.
+  assert.equal(await page.locator('[data-template-reference]').count(), 0, 'no reference card before a template is applied')
+  await prompt().fill('old prompt')
+  await page.locator('[data-template-library-trigger]').first().click()
+  await page.getByRole('button', { name: /Template fixture/ }).click()
+  await page.getByRole('button', { name: '替换当前提示词', exact: true }).click()
+  await waitFor(async () => await page.locator('[data-template-reference]').count() === 1, 'template reference card appears after applying a template')
+  assert.equal(await prompt().inputValue(), 'Template prompt text')
+  assert.match(await page.locator('[data-template-reference]').innerText(), /Template fixture/)
+  const refImage = page.locator('[data-template-reference] img')
+  await waitFor(async () => await refImage.evaluate(img => img.complete && img.naturalWidth > 0), 'reference image loads')
+  await page.locator('[data-template-reference-close]').click()
+  assert.equal(await page.locator('[data-template-reference]').count(), 0, 'the close button hides the reference card')
+  assert.equal(await prompt().inputValue(), 'Template prompt text', 'closing the reference keeps the prompt')
+  await prompt().fill('old prompt again')
+  await page.locator('[data-template-library-trigger]').first().click()
+  await page.getByRole('button', { name: /Template fixture/ }).click()
+  await page.getByRole('button', { name: '替换当前提示词', exact: true }).click()
+  await waitFor(async () => await page.locator('[data-template-reference]').count() === 1, 'reference card returns after re-applying')
+  await page.locator('[data-clear-prompt]').click()
+  assert.equal(await page.locator('[data-template-reference]').count(), 0, 'clearing the prompt removes the reference card')
+  // Re-apply a template, then edit the prompt text: the reference card and its
+  // origin snapshot stay attached and ride along with the generation request.
+  await prompt().fill('temporary prompt')
+  await page.locator('[data-template-library-trigger]').first().click()
+  await page.getByRole('button', { name: /Template fixture/ }).click()
+  await page.getByRole('button', { name: '替换当前提示词', exact: true }).click()
+  await waitFor(async () => await page.locator('[data-template-reference]').count() === 1, 'reference card returns before editing the prompt')
   await prompt().fill('text run')
+  assert.equal(await page.locator('[data-template-reference]').count(), 1, 'editing the template prompt keeps its reference')
   await page.getByText('多模型对比', { exact: true }).click()
   await page.locator('[data-compare-drawer]').waitFor()
   const check = (channel, model) => page.locator(`[data-compare-channel="${channel}"] [data-compare-model="${model}"] input`)
@@ -82,6 +117,8 @@ try {
   assert.equal(await board().locator('[data-generation-animation]').count(), 3, 'every pending card shows the generation animation')
   await waitFor(async () => await slots().count() === 3 && await slots().locator('[data-result-meta]').count() === 2, 'initial comparison settles with one failed card')
   assert.deepEqual(requests.slice(0, 3).map(r => `${r.channelId}/${r.model}`), ['one/gpt-image-2', 'one/gpt-image-2.5-flare', 'two/gpt-image-2'])
+  assert.deepEqual(requests[0].template, { sourceId: 'vibeui', id: 't1', title: 'Template fixture', image: 'case-fixture.png', category: 'Product', categoryZh: '产品与电商', sourceLabel: '@author' }, 'the generation request carries the template origin snapshot')
+  assert.deepEqual(requests.slice(0, 3).map(r => r.template?.id), ['t1', 't1', 't1'], 'every comparison request keeps the template origin')
   const ids = await slots().evaluateAll(elements => elements.map(el => el.dataset.studioSlot))
   assert.equal(await slots().first().getAttribute('data-task-status'), 'failed')
   await page.getByRole('button', { name: 'Toggle workspace', exact: true }).click()

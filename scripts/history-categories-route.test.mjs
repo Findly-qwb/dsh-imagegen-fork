@@ -130,4 +130,30 @@ test('thumbnail cache routes serve uploaded JPEGs and refName stays bounded', as
   const row = (await invoke(list, {})).body.entries.find(entry => entry.id === 'route-refname')
   assert.ok(row.refName.length <= 1024)
   assert.ok(row.images[0].thumbUrl.endsWith('/history/thumb/route-refname-0-e512.jpg?v=512'))
+
+  // The template origin survives the history route round-trip; malformed
+  // payloads are ignored instead of failing the append.
+  const template = { sourceId: 'vibeui', id: '444', title: '模板标题', image: 'case444.jpg', category: 'Posters', categoryZh: '海报与排版', sourceLabel: '@author' }
+  await invoke(append, { entry: {
+    id: 'route-template', createdAt: Date.now(), mode: 'text', model: 'gpt-image-2', prompt: 'template prompt',
+    size: '1:1', quality: '1k', detail: '', n: 1, images: [{ b64: PNG, mime: 'image/png' }], template,
+  } })
+  await invoke(append, { entry: {
+    id: 'route-template-bad', createdAt: Date.now(), mode: 'text', model: 'gpt-image-2', prompt: 'bad template',
+    size: '1:1', quality: '1k', detail: '', n: 1, images: [{ b64: PNG, mime: 'image/png' }],
+    template: { ...template, sourceId: 'unknown-source' },
+  } })
+  const badAppend = await invoke(append, { entry: {
+    id: 'route-template-bad-title', createdAt: Date.now(), mode: 'text', model: 'gpt-image-2', prompt: 'blank title',
+    size: '1:1', quality: '1k', detail: '', n: 1, images: [{ b64: PNG, mime: 'image/png' }],
+    template: { ...template, title: '   ' },
+  } })
+  assert.equal(badAppend.body.ok, true, 'a malformed template snapshot never fails the append')
+  const listed = (await invoke(list, {})).body.entries
+  assert.deepEqual(listed.find(entry => entry.id === 'route-template').template, template)
+  for (const id of ['route-template-bad', 'route-template-bad-title']) {
+    const entry = listed.find(item => item.id === id)
+    assert.ok(entry, `${id} is still stored`)
+    assert.equal(entry.template, undefined, `${id} drops its malformed template`)
+  }
 })

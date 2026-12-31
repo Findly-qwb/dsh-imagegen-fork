@@ -118,6 +118,7 @@ export class ImageGenerationRuntime {
         ...request.slotKey === undefined ? {} : { slotKey: request.slotKey },
         ...request.slotLabel === undefined ? {} : { slotLabel: request.slotLabel },
         ...request.canvas === undefined ? {} : { canvas: request.canvas },
+        ...request.template === undefined ? {} : { template: request.template },
       })
       return { ...result, history }
     } catch (error) {

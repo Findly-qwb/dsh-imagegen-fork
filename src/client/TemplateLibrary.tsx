@@ -18,7 +18,7 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ImageGenApi } from './api.ts'
 import { errorMessage, tt } from './helpers.ts'
 import { useImageGenLanguageTick } from './use-language.ts'
-import { CIVITAI_PERIODS, DEFAULT_CIVITAI_PERIOD, TEMPLATE_SOURCES, TEMPLATES_API, isCivitaiPeriod, isPromptlessTemplate, type CivitaiPeriod, type TemplateCase, type TemplateFavorite, type TemplateListResult } from '../protocol.ts'
+import { CIVITAI_PERIODS, DEFAULT_CIVITAI_PERIOD, TEMPLATE_SOURCES, TEMPLATES_API, isCivitaiPeriod, isPromptlessTemplate, type CivitaiPeriod, type TemplateCase, type TemplateFavorite, type TemplateListResult, type TemplateOrigin } from '../protocol.ts'
 import { DRAWER_WIDTH_KEY, readDrawerWidth, readRecentTemplates, rememberTemplate, type TemplateApplyMode, type TemplateEntry } from './template-library-state.ts'
 import css from './templates.module.css'
 
@@ -50,7 +50,7 @@ function favoriteKeyOf(sourceId: string, item: TemplateCase): string {
 }
 
 /** Same-origin URL of one case's reference image (host caching proxy). */
-function imageUrlOf(sourceId: string, item: TemplateCase): string {
+export function templateImageUrl(sourceId: string, item: Pick<TemplateCase, 'image'>): string {
   return `${TEMPLATES_API.image}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}`
 }
 
@@ -58,12 +58,30 @@ function imageUrlOf(sourceId: string, item: TemplateCase): string {
 const THUMB_EDGE = 384
 const THUMB_QUALITY = 0.82
 
+/** Snapshot a picked template case for persistence beside a history entry. */
+export function templateOriginOf(entry: TemplateEntry): TemplateOrigin {
+  const { item } = entry
+  return {
+    sourceId: entry.sourceId,
+    id: item.id,
+    title: item.title,
+    image: item.image,
+    category: item.category,
+    categoryZh: item.categoryZh,
+    sourceLabel: item.sourceLabel,
+  }
+}
+
 /** Same-origin URL of the cached card thumbnail for one reference image.
  *  The `v` query carries the thumbnail edge so a future size bump invalidates
  *  the browser's cached copy of the previous (smaller) thumbnails too. */
-function thumbUrlOf(sourceId: string, item: TemplateCase): string {
+export function templateThumbUrl(sourceId: string, item: Pick<TemplateCase, 'image'>): string {
   return `${TEMPLATES_API.thumbnail}/${encodeURIComponent(sourceId)}/${encodeURIComponent(item.image)}?v=${THUMB_EDGE}`
 }
+
+/** Internal aliases used by this module. */
+const imageUrlOf = templateImageUrl
+const thumbUrlOf = templateThumbUrl
 
 /** References known to have no usable thumbnail cache this session. */
 const thumbUnavailable = new Set<string>()
@@ -255,8 +273,10 @@ export function TemplateLibraryButton(props: { onClick: () => void; expanded: bo
 /** The shared wide drawer. Existing callers keep the same prompt callback. */
 export function TemplateLibrary(props: {
   api: ImageGenApi
-  /** Hand a picked prompt back to the studio form and close the library. */
-  onUse: (prompt: string, mode?: TemplateApplyMode) => void
+  /** Hand a picked prompt back to the studio form and close the library.
+   *  The optional third argument identifies the applied template so the
+   *  studio can show its reference image beside the prompt. */
+  onUse: (prompt: string, mode?: TemplateApplyMode, template?: TemplateEntry) => void
   anchor?: HTMLElement | null
   hasExistingPrompt?: boolean
   appendOnly?: boolean
@@ -636,8 +656,9 @@ export function TemplateLibrary(props: {
     if (isPromptlessTemplate(selected.item)) return
     const prompt = selected.item.prompt
     setRecents(rememberTemplate(selected, recents))
+    const applied = selected
     setSelected(null)
-    onUse(prompt, props.appendOnly ? 'append' : mode)
+    onUse(prompt, props.appendOnly ? 'append' : mode, applied)
     onClose()
   }
 

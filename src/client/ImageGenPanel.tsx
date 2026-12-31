@@ -33,7 +33,7 @@ import { errorMessage, tt } from './helpers.ts'
 import { sidebarModeOf } from './sidebar-mode.ts'
 import { renderMarkdown } from './markdown.tsx'
 import { openImageGenConfig } from './config-entry.tsx'
-import { TemplateLibrary, TemplateLibraryButton } from './TemplateLibrary.tsx'
+import { TemplateLibrary, TemplateLibraryButton, templateOriginOf, templateThumbUrl } from './TemplateLibrary.tsx'
 import { ReferenceImages } from './ReferenceImages.tsx'
 import { clipboardImageFiles, EDIT_REFERENCE_LIMIT, editReferenceLimit, useEditReferences, type EditReference } from './reference-images.ts'
 import { copyGeneratedImage } from './image-clipboard.ts'
@@ -49,9 +49,9 @@ import { PromptEditorDialog } from './PromptEditorDialog.tsx'
 import { ModelPicker, resolveModelChoice, type ModelPickerValue } from './ModelPicker.tsx'
 import { CompareDrawer } from './CompareDrawer.tsx'
 import { useImageGenLanguageTick } from './use-language.ts'
-import { HISTORY_CATEGORY_MAX_DEPTH, type DiagnosticEntry, type EcommerceRefRole, type GeneratedImage, type GenerateMode, type GenerateRequest, type GenerationTask, type GenerationTaskStatus, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryImageRef, type ProductSetDraft, type ProductSetSlot, type UpdateInfo } from '../protocol.ts'
+import { HISTORY_CATEGORY_MAX_DEPTH, normalizeTemplateOrigin, type DiagnosticEntry, type EcommerceRefRole, type GeneratedImage, type GenerateMode, type GenerateRequest, type GenerationTask, type GenerationTaskStatus, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryImageRef, type ProductSetDraft, type ProductSetSlot, type TemplateOrigin, type UpdateInfo } from '../protocol.ts'
 import type { GalleryContents, GalleryFolder, GalleryFolderAction, GalleryPlacement } from '../protocol.ts'
-import { AGENT_IMAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, type SubscriptionProvider } from '../protocol.ts'
+import { AGENT_IMAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TEMPLATES_API, type SubscriptionProvider } from '../protocol.ts'
 import type { ImageGenConfig, ImageGenScope, ImageModelGroup } from './settings-scope.ts'
 import { imageModelOptions } from './settings-scope.ts'
 import {
@@ -1008,6 +1008,11 @@ export function ImageGenPanel(props: {
     setWorkspace('canvas')
   }
   const [prompt, setPrompt] = useState('')
+  /** Template whose prompt is loaded in the box, shown as a reference card
+   *  between the prompt and the parameters so the operator can compare the
+   *  generated image with the source. Persisted with history entries when a
+   *  generation runs, so reopening that record restores the same card. */
+  const [templateReference, setTemplateReference] = useState<TemplateOrigin | null>(null)
   const promptInput = useRef<HTMLTextAreaElement>(null)
   /** The full-window prompt editor: the composer column is too narrow to read a
    *  long prompt, and growing the box vertically never fixes that. */
@@ -2023,7 +2028,11 @@ export function ImageGenPanel(props: {
     setEnhancing(true)
     setError(null)
     try {
-      setPrompt(await api.enhancePrompt(prompt))
+      const enhanced = await api.enhancePrompt(prompt)
+      // The box no longer holds the template text verbatim, so its reference
+      // image no longer describes this prompt.
+      setPrompt(enhanced)
+      setTemplateReference(null)
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -2158,6 +2167,9 @@ export function ImageGenPanel(props: {
       quality: activeQuality,
       n: count,
       detail,
+      // Persist the template origin with the history record so reopening it
+      // restores the same reference card; absent for non-template prompts.
+      ...templateReference === null ? {} : { template: templateReference },
       ...(tab === 'edit' && editMask !== undefined ? { mask: editMask } : {}),
       ...(tab === 'edit' && editReferences.images.length > 0 ? {
         image: editReferences.images[0]!.dataUrl,
@@ -2517,6 +2529,10 @@ export function ImageGenPanel(props: {
     const targetGroups = targetTab === 'edit' ? editModelGroups : modelGroups
     const restored = resolveModelChoice(targetGroups, { channelId: entry.channelId ?? '', model: entry.model }, defaultChannelId)
     setPrompt(entry.prompt)
+    // A history record carries the template it was generated from; show that
+    // same reference image when it exists, and clear otherwise. Validate again
+    // client-side so a hand-edited or synced index cannot drive broken URLs.
+    setTemplateReference(normalizeTemplateOrigin(entry.template) ?? null)
     setSize(normalizeSize(entry.size))
     setQuality(normalizeQuality(entry.quality))
     setCount(normalizeCount(entry.n))
@@ -2621,6 +2637,7 @@ export function ImageGenPanel(props: {
     setModeErrors(previous => ({ ...previous, edit: null }))
     setCompareEnabled(false)
     setPrompt('')
+    setTemplateReference(null)
     openTab('edit')
   }
 
@@ -2964,6 +2981,7 @@ export function ImageGenPanel(props: {
     setHistoryLoadingMode(null)
     openTab('text')
     setPrompt('')
+    setTemplateReference(null)
     editReferences.clear()
     setImages([])
     setPreview(null)
@@ -2993,7 +3011,7 @@ export function ImageGenPanel(props: {
       return
     }
     const sourceRefName = sanitizeRefName(editReferences.images.map(image => image.name).join('、'))
-    const source: Pick<GenerateRequest, 'mode' | 'model' | 'prompt' | 'size' | 'quality' | 'detail' | 'refName' | 'channelId' | 'channel'> = entry ?? viewingEntry ?? {
+    const source: Pick<GenerateRequest, 'mode' | 'model' | 'prompt' | 'size' | 'quality' | 'detail' | 'refName' | 'channelId' | 'channel' | 'template'> = entry ?? viewingEntry ?? {
       mode: tab === 'edit' ? 'edit' as GenerateMode : 'text' as GenerateMode,
       model,
       prompt: prompt.trim(),
@@ -3001,6 +3019,7 @@ export function ImageGenPanel(props: {
       quality: activeQuality,
       detail,
       ...sourceRefName === undefined ? {} : { refName: sourceRefName },
+      ...templateReference === null ? {} : { template: templateReference },
     }
     setGalleryAdding(true)
     try {
@@ -3018,6 +3037,7 @@ export function ImageGenPanel(props: {
         ...source.channelId === undefined ? {} : { channelId: source.channelId },
         ...source.channel === undefined ? {} : { channel: source.channel },
         ...source.refName === undefined ? {} : { refName: source.refName },
+        ...source.template === undefined ? {} : { template: source.template },
       }, placement)
       setGallery(result.entries)
       showGalleryMessage(tt(placement !== undefined ? 'gallery.folderSaved' : result.added ? 'gallery.added' : 'gallery.already'))
@@ -3537,7 +3557,10 @@ export function ImageGenPanel(props: {
     })) { closePreview(); return }
     openTab('edit')
     setModeErrors(previous => ({ ...previous, edit: null }))
-    if (prompt.trim() === '' && previewImage.revisedPrompt !== undefined) setPrompt(previewImage.revisedPrompt)
+    if (prompt.trim() === '' && previewImage.revisedPrompt !== undefined) {
+      setPrompt(previewImage.revisedPrompt)
+      setTemplateReference(null)
+    }
     closePreview()
   }
 
@@ -4477,7 +4500,13 @@ export function ImageGenPanel(props: {
                   className={css.prompt}
                   value={prompt}
                   placeholder={tt('prompt.placeholder')}
-                  onChange={(event) => { setPrompt(event.target.value) }}
+                  onChange={(event) => {
+                    const next = event.target.value
+                    setPrompt(next)
+                    // Emptying the box detaches the template reference so a
+                    // cleared prompt never keeps showing an unrelated image.
+                    if (next.trim() === '') setTemplateReference(null)
+                  }}
                 />
                 {/* The composer column is narrow: open the prompt full-window
                     instead of asking the user to drag a resize handle. */}
@@ -4493,7 +4522,7 @@ export function ImageGenPanel(props: {
                 </button>
               </div>
               <div className={css.promptFooter}>
-                <button type="button" className={css.promptClear} data-clear-prompt="" disabled={prompt === '' || enhancing} onClick={() => { setPrompt(''); promptInput.current?.focus() }}>{tt('prompt.clear')}</button>
+                <button type="button" className={css.promptClear} data-clear-prompt="" disabled={prompt === '' || enhancing} onClick={() => { setPrompt(''); setTemplateReference(null); promptInput.current?.focus() }}>{tt('prompt.clear')}</button>
                 <button
                   type="button"
                   className={css.enhanceButton}
@@ -4514,6 +4543,42 @@ export function ImageGenPanel(props: {
                 </span>
               </div>
             </section>
+
+            {/* current template reference: shows the source image whose prompt
+                was loaded into the box so the result can be compared with it. */}
+            {isGeneration && templateReference !== null && templateReference.image !== '' ? (
+              <section className={css.card} data-template-reference="">
+                <div className={css.templateRefHeader}>
+                  <span className={css.paramLabel}>{tt('templateRef.title')}</span>
+                  <button type="button" className={css.templateRefClose} data-template-reference-close="" aria-label={tt('templateRef.close')} title={tt('templateRef.close')} onClick={() => { setTemplateReference(null) }}>
+                    <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                </div>
+                <div className={css.templateRefBody}>
+                  <img
+                    className={css.templateRefImage}
+                    src={templateThumbUrl(templateReference.sourceId, templateReference)}
+                    alt={templateReference.title}
+                    decoding="async"
+                    onError={event => {
+                      const img = event.currentTarget
+                      // Fall back to the original once when the thumbnail cache misses.
+                      if (img.dataset.fallback === undefined) {
+                        img.dataset.fallback = '1'
+                        img.src = `${TEMPLATES_API.image}/${encodeURIComponent(templateReference.sourceId)}/${encodeURIComponent(templateReference.image)}`
+                      }
+                    }}
+                  />
+                  <div className={css.templateRefInfo}>
+                    <strong className={css.templateRefName} title={templateReference.title}>{templateReference.title}</strong>
+                    <span className={css.templateRefMeta}>
+                      {(templateReference.categoryZh || templateReference.category)}
+                      {templateReference.sourceLabel !== '' ? ` · ${templateReference.sourceLabel}` : ''}
+                    </span>
+                  </div>
+                </div>
+              </section>
+            ) : null}
 
             {/* parameters */}
             <section className={css.card}>
@@ -4750,6 +4815,7 @@ export function ImageGenPanel(props: {
                 } else {
                   openTab(reverseTarget?.reference ? 'edit' : reverseTarget?.destination ?? 'text')
                   setPrompt(text)
+                  setTemplateReference(null)
                 }
                 setError(null)
                 if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(() => { promptInput.current?.focus() })
@@ -5113,6 +5179,7 @@ export function ImageGenPanel(props: {
               api={api}
               onUse={(text) => {
                 setPrompt(text)
+                setTemplateReference(null)
                 setError(null)
               }}
             />
@@ -5209,13 +5276,18 @@ export function ImageGenPanel(props: {
           hasExistingPrompt={prompt.trim() !== ''}
           appendOnly={workspace === 'ecommerce'}
           onClose={() => { setLibraryOpen(false) }}
-          onUse={(text, mode) => {
+          onUse={(text, mode, template) => {
             if (workspace === 'ecommerce') {
               setEcommerce(current => ({ ...current, promptInfo: mergeTemplatePrompt(current.promptInfo, text, 'append') }))
               setEcommercePreview(false)
+              // The prompt box keeps its previous text across workspaces; a
+              // template applied to the ecommerce prompt must not leave a
+              // stale reference card over the normal prompt when switching back.
+              setTemplateReference(null)
             } else {
               if (tab === 'gallery') openTab('text')
               setPrompt(current => mergeTemplatePrompt(current, text, mode))
+              setTemplateReference(template === undefined ? null : templateOriginOf(template))
             }
             setError(null)
             setLibraryOpen(false)
@@ -5431,9 +5503,12 @@ export function ImageGenPanel(props: {
           limit={promptLimit}
           overLimit={promptOverLimit}
           enhancing={enhancing}
-          onChange={next => { setPrompt(next) }}
+          onChange={next => {
+            setPrompt(next)
+            if (next.trim() === '') setTemplateReference(null)
+          }}
           onEnhance={() => { void enhanceCurrentPrompt() }}
-          onClear={() => { setPrompt('') }}
+          onClear={() => { setPrompt(''); setTemplateReference(null) }}
           close={() => { setPromptEditorOpen(false) }}
         />
       ) : null}

@@ -19,6 +19,10 @@ const entries = ['text-a', 'text-b', 'edit', 'missing'].map((id, index) => ({
   size: '16:9', quality: '2k', detail: '', n: 1, images: [{ url: `/history/image/${id}.png`, mime: 'image/png' }],
 }))
 entries.push({ ...entries[0], id: 'live-history', prompt: 'Saved live task', comparisonId: 'live-run', images: [{ url: '/history/image/live.png', mime: 'image/png' }] })
+const templateOrigin = { sourceId: 'vibeui', id: '444', title: '迪斯科镜面 3D App 图标', image: 'case444.jpg', category: 'Posters', categoryZh: '海报与排版', sourceLabel: '@vista8' }
+// Mark one existing record as generated from a template; keep the entry count
+// (and thus pagination) identical to the unmarked fixture.
+entries[1].template = templateOrigin
 const delays = new Map()
 const json = (res, value) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
 const css = `:root{--dsw-alias-bg-base:#fff;--dsw-alias-bg-layer-1:#fcfcfd;--dsw-alias-bg-layer-2:#f1f2f6;--dsw-alias-border-l1:#e2e3ea;--dsw-alias-label-primary:#25262a;--dsw-alias-label-secondary:#575b65;--dsw-alias-label-tertiary:#858b98}*{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,sans-serif}body{display:flex}#root{flex:1;min-width:0;height:100%}.fixture-controls{height:36px;display:flex;align-items:center;gap:10px;padding:4px 14px;background:#eceef3}.host_sidebarCol{width:260px;flex:none}.host_root{height:100%;display:flex;flex-direction:column;padding:8px;gap:8px}.host_logoRow{height:36px;flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;position:relative}.host_brand{flex:1;display:flex;align-items:center;border:0;background:transparent;font:inherit;color:#25262a;text-align:left;cursor:pointer}.host_toggle{width:28px;height:28px;flex:none;border:0;border-radius:6px;background:transparent;color:#575b65;cursor:pointer}.host_newSessionRow{height:38px;flex:none;display:flex;align-items:center;gap:6px}.host_newSessionAnchor{display:contents}.host_newSession{container-type:inline-size;flex:1 1 auto;min-width:0;height:38px;overflow:hidden}.host_newSessionContent{display:flex;gap:8px;align-items:center;justify-content:center;width:100cqw;white-space:nowrap}.host_quickAction{width:28px;flex:none}.host_scrollRegion,.host_scrollArea{display:flex;flex:1;min-height:0;flex-direction:column}.host_scrollRegion{margin-top:4px}.host_regionArea{flex:1;min-height:0;position:relative}.host_footArea{height:40px;flex:none;display:flex;flex-direction:column}.host_footerActions{flex:none}.host_settingsArea{flex:none}.host_settings{width:100%;height:32px}.host_panelList{display:flex;flex-direction:column;gap:2px;margin-bottom:8px}.host_panelEntry{display:flex;border-inline:3px solid transparent;border-radius:8px;background-clip:padding-box}.host_panelUnpin{width:28px;height:28px;flex:none;border:0;background:transparent}.host_panelRow{display:flex;align-items:center;gap:6px;width:100%;min-height:32px;margin:0;padding:5px 9px;box-sizing:border-box;border:0;border-radius:8px;background:transparent;color:#25262a;font:inherit;line-height:22px;text-align:left;cursor:pointer}`
@@ -72,6 +76,10 @@ export async function startHistoryFixture({ routes = [] } = {}) {
     const route = routes.find(item => item.kind === 'exact' ? req.url === item.path : req.url.startsWith(`${item.path}/`))
     if (route) return route.handler(req, res)
     if (req.url === '/preview.js') { res.setHeader('content-type', 'text/javascript'); return res.end(readFileSync(new URL('../.studio-preview/preview.js', import.meta.url))) }
+    // Template thumbnail/original routes for the reference card restored from a
+    // history entry; the card falls back to the original when the thumb 404s.
+    if (req.url.startsWith('/api/dsh-imagegen/templates/thumbnail/')) { res.writeHead(404); return res.end('not found') }
+    if (req.url.startsWith('/api/dsh-imagegen/templates/image/')) { res.setHeader('content-type', 'image/png'); return res.end(assets['text-b']) }
     if (req.url.startsWith('/history/image/')) {
       const id = req.url.split('/').at(-1).replace('.png', '')
       if (req.headers['sec-fetch-dest'] !== 'image') {

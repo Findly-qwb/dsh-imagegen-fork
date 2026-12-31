@@ -12,7 +12,7 @@ import { promises as fs } from 'node:fs'
 import { pickImageMetadata } from './image-metadata.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { GALLERY_API, GALLERY_FOLDER_NAME_LIMIT, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
+import { GALLERY_API, GALLERY_FOLDER_NAME_LIMIT, normalizeTemplateOrigin, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput, type TemplateOrigin } from './protocol.ts'
 import { sanitizeRefName } from './ref-name.ts'
 import { clearThumbnails, readThumbnail, removeThumbnail, thumbnailFileOf, THUMBNAIL_EDGE, writeThumbnail } from './image-thumbnails.ts'
 import { notifyImageSaved } from './storage-sync.ts'
@@ -90,6 +90,8 @@ interface StoredEntry {
   slotKey?: string
   slotLabel?: string
   canvas?: HistoryEntryInput['canvas']
+  /** Prompt-template origin snapshot; absent for non-template generations. */
+  template?: TemplateOrigin
 }
 
 /** The index.json shape. */
@@ -343,6 +345,12 @@ function toWire(entry: StoredEntry): HistoryEntry {
     ...entry.slotKey === undefined ? {} : { slotKey: entry.slotKey },
     ...entry.slotLabel === undefined ? {} : { slotLabel: entry.slotLabel },
     ...entry.canvas === undefined ? {} : { canvas: entry.canvas },
+    // Malformed or unknown template snapshots are dropped on projection rather
+    // than invalidating the whole gallery index.
+    ...(() => {
+      const template = normalizeTemplateOrigin(entry.template)
+      return template === undefined ? {} : { template }
+    })(),
   }
 }
 
@@ -422,6 +430,10 @@ export async function appendGallery(input: HistoryEntryInput, placement?: Galler
       ...input.slotKey === undefined ? {} : { slotKey: input.slotKey },
       ...input.slotLabel === undefined ? {} : { slotLabel: input.slotLabel },
       ...input.canvas === undefined ? {} : { canvas: input.canvas },
+      ...(() => {
+        const template = normalizeTemplateOrigin(input.template)
+        return template === undefined ? {} : { template }
+      })(),
     }
     if (placement !== undefined) {
       placeEntry(entry, placement.folderId)

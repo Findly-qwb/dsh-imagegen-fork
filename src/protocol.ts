@@ -1226,6 +1226,8 @@ export interface GenerateRequest extends EcommerceTaskMeta, IterationMeta {
   canvas?: CanvasTaskMeta
   /** LoRAs selected for a ModelScope API-Inference run (id + weight). */
   loras?: Array<{ id: string, weight: number }>
+  /** Prompt-template origin, persisted with the resulting history entry. */
+  template?: TemplateOrigin
 }
 
 /** One generated image, normalized host-side to base64 so the browser never
@@ -1431,6 +1433,64 @@ export interface HistoryCategory {
 /** Maximum zero-based nesting depth for a history category. */
 export const HISTORY_CATEGORY_MAX_DEPTH = 3
 
+/** Snapshot of the prompt-template case a generation came from, kept with the
+ *  history entry so reopening it can show the same reference image. */
+export interface TemplateOrigin {
+  /** Template source id (`vibeui`, `canghe`, …). */
+  sourceId: string
+  /** Case id within that source. */
+  id: string
+  title: string
+  /** Reference-image key or absolute URL ('' when none). */
+  image: string
+  category: string
+  categoryZh: string
+  sourceLabel: string
+}
+
+/** Maximum accepted lengths of one TemplateOrigin snapshot. */
+const TEMPLATE_ORIGIN_TEXT_MAX = 200
+const TEMPLATE_ORIGIN_IMAGE_MAX = 4000
+
+/** Validate an untrusted template-origin snapshot; undefined when unusable. */
+export function normalizeTemplateOrigin(value: unknown): TemplateOrigin | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const raw = value as Record<string, unknown>
+  if (typeof raw.sourceId !== 'string' || !isTemplateSourceId(raw.sourceId)) return undefined
+  const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+  if (id === '' || id.length > TEMPLATE_ORIGIN_TEXT_MAX) return undefined
+  if (typeof raw.title !== 'string' || raw.title.trim() === '') return undefined
+  if (raw.image !== undefined && typeof raw.image !== 'string') return undefined
+  const image = typeof raw.image === 'string' ? raw.image.trim() : ''
+  if (image.length > TEMPLATE_ORIGIN_IMAGE_MAX) return undefined
+  // A snapshot is only renderable when the reference is a bare image file
+  // name or a well-formed absolute http(s) URL; anything else is not a
+  // template image reference.
+  if (image !== '' && !isTemplateImageReference(image)) return undefined
+  const text = (key: 'category' | 'categoryZh' | 'sourceLabel'): string =>
+    typeof raw[key] === 'string' ? (raw[key] as string).slice(0, TEMPLATE_ORIGIN_TEXT_MAX) : ''
+  return {
+    sourceId: raw.sourceId,
+    id,
+    title: raw.title.slice(0, TEMPLATE_ORIGIN_TEXT_MAX),
+    image,
+    category: text('category'),
+    categoryZh: text('categoryZh'),
+    sourceLabel: text('sourceLabel'),
+  }
+}
+
+/** Bare image file name (same shape as the host image cache) or absolute http(s) URL. */
+function isTemplateImageReference(image: string): boolean {
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g|webp|gif)$/i.test(image)) return !image.includes('..')
+  try {
+    const url = new URL(image)
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.username === '' && url.password === ''
+  } catch {
+    return false
+  }
+}
+
 export interface HistoryEntry extends EcommerceTaskMeta, IterationMeta {
   refs?: HistoryImageRef[]
   id: string
@@ -1464,6 +1524,8 @@ export interface HistoryEntry extends EcommerceTaskMeta, IterationMeta {
   /** User-created history category; absent means uncategorized. */
   categoryId?: string
   canvas?: CanvasTaskMeta
+  /** Prompt-template origin of this generation; absent for non-template runs. */
+  template?: TemplateOrigin
 }
 
 /** A history entry the client submits for persistence (images still carry base64). */
@@ -1491,4 +1553,6 @@ export interface HistoryEntryInput extends EcommerceTaskMeta, IterationMeta {
   comparisonModels?: string[]
   loras?: Array<{ id: string, weight: number }>
   canvas?: CanvasTaskMeta
+  /** Prompt-template origin of this generation; absent for non-template runs. */
+  template?: TemplateOrigin
 }

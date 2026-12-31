@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { JSDOM, VirtualConsole } from 'jsdom'
 import { addPaginatedHistory, startHistoryFixture } from './history-fixture.mjs'
 
-const { server, base, assets, entries, delays, settingsMutations } = await startHistoryFixture()
+const { server, base, assets, entries, delays, settingsMutations, requests } = await startHistoryFixture()
 let page
 async function openPage(savedSelection, seedLive = false, settings = false) {
   const errors = [], console = new VirtualConsole()
@@ -54,6 +54,27 @@ try {
   page.click(page.history('text-a'))
   await page.expectImage('text-a')
   assert.equal(liveBoard(), null, 'another record owns the canvas while the live board waits in memory')
+  // A history record saved from a template restores its reference-image card.
+  const referenceCard = () => page.document.querySelector('[data-template-reference]')
+  assert.equal(referenceCard(), null, 'a plain history record shows no template reference')
+  page.click(page.history('text-b'))
+  await page.expectImage('text-b')
+  await page.waitFor(() => referenceCard() !== null, 'templated history record restores the template reference card')
+  assert.match(referenceCard().textContent, /迪斯科镜面 3D App 图标/)
+  // jsdom never decodes images, so the thumbnail failure is simulated by
+  // dispatching the error event the card's onError handler listens for.
+  const refImg = referenceCard().querySelector('img')
+  assert.match(refImg.getAttribute('src'), /^\/api\/dsh-imagegen\/templates\/thumbnail\/vibeui\/case444\.jpg\?v=/)
+  refImg.dispatchEvent(new page.window.Event('error'))
+  await page.waitFor(() => /^\/api\/dsh-imagegen\/templates\/image\/vibeui\/case444\.jpg$/.test(referenceCard().querySelector('img').getAttribute('src')), 'missing thumbnail falls back to the original image route')
+  // Closing the card and reopening the same templated record restores it again.
+  page.click(referenceCard().querySelector('[data-template-reference-close]'))
+  page.click(page.history('text-a'))
+  await page.expectImage('text-a')
+  await page.waitFor(() => referenceCard() === null, 'a non-template history record clears the template reference')
+  page.click(page.history('text-b'))
+  await page.expectImage('text-b')
+  await page.waitFor(() => referenceCard() !== null, 'reopening the templated record restores the card again')
   page.click(liveRow())
   await page.expectImage('live')
   page.click(resultMenu())
@@ -153,6 +174,14 @@ try {
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(page.images().length, 0, 'new creation cancels the old hydration')
   assert.equal(page.document.querySelector('[data-dsh-imagegen-history-main][aria-current=true]'), null)
+  // Reopening a templated record and generating from it submits its template
+  // origin with the task request (the fixture records submitted bodies).
+  page.click(page.history('text-b'))
+  await page.waitFor(() => page.document.querySelector('[data-template-reference]') !== null, 'templated record restores its reference card')
+  const submitCount = requests.length
+  page.click(page.button('开始生成'))
+  await page.waitFor(() => requests.length === submitCount + 1, 'restored template record submits a generation')
+  assert.deepEqual(requests.at(-1).template, { sourceId: 'vibeui', id: '444', title: '迪斯科镜面 3D App 图标', image: 'case444.jpg', category: 'Posters', categoryZh: '海报与排版', sourceLabel: '@vista8' }, 'a regenerated history record keeps its template origin')
   assert.deepEqual(page.errors, [])
   console.log('PASS history DOM E2E: exact record pixels, independent mode selection, async races, fresh-document recovery, failures, reset, timestamps and native sidebar wrapper repair')
   page.dom.window.close()

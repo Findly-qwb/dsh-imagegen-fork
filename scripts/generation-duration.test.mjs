@@ -52,6 +52,17 @@ test('API generations keep a fixed duration through slow history writes, for tex
   }
 })
 
+test('generation requests carry the prompt-template origin into the persisted history entry', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{ b64_json: png }] }))
+  let persisted
+  const runtime = new ImageGenerationRuntime(resolve, { append: async entry => { persisted = entry; return [] } })
+  const template = { sourceId: 'vibeui', id: '444', title: '模板标题', image: 'case444.jpg', category: 'Posters', categoryZh: '海报与排版', sourceLabel: '@author' }
+  await runtime.run({ ...request, template })
+  assert.deepEqual(persisted.template, template, 'template origin reaches the history append')
+  await runtime.run({ ...request })
+  assert.equal(persisted.template, undefined, 'non-template generations store no template origin')
+})
+
 test('subscription generations retain the same timing metadata', async t => {
   let now = 20000
   t.mock.method(performance, 'now', () => now)
